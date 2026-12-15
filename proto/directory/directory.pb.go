@@ -22,22 +22,24 @@ const (
 )
 
 type NodeInfo struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Id            uint32                 `protobuf:"varint,1,opt,name=id,proto3" json:"id,omitempty"`
-	Address       string                 `protobuf:"bytes,2,opt,name=address,proto3" json:"address,omitempty"`                      // UDP/TLS адрес для трафика
-	PublicKey     []byte                 `protobuf:"bytes,3,opt,name=public_key,json=publicKey,proto3" json:"public_key,omitempty"` // ed25519
-	X25519Pub     []byte                 `protobuf:"bytes,4,opt,name=x25519_pub,json=x25519Pub,proto3" json:"x25519_pub,omitempty"` // X25519
-	NodeType      string                 `protobuf:"bytes,5,opt,name=node_type,json=nodeType,proto3" json:"node_type,omitempty"`
-	Active        bool                   `protobuf:"varint,6,opt,name=active,proto3" json:"active,omitempty"`
-	Country       string                 `protobuf:"bytes,7,opt,name=country,proto3" json:"country,omitempty"`
-	City          string                 `protobuf:"bytes,8,opt,name=city,proto3" json:"city,omitempty"`
-	Load          float64                `protobuf:"fixed64,9,opt,name=load,proto3" json:"load,omitempty"`
-	LastSeen      int64                  `protobuf:"varint,10,opt,name=last_seen,json=lastSeen,proto3" json:"last_seen,omitempty"`
-	GrpcAddress   string                 `protobuf:"bytes,11,opt,name=grpc_address,json=grpcAddress,proto3" json:"grpc_address,omitempty"` // gRPC адрес узла (gossip, регистрация)
-	RegisterSig   []byte                 `protobuf:"bytes,12,opt,name=register_sig,json=registerSig,proto3" json:"register_sig,omitempty"` // ed25519-подпись узла своей регистрации
-	RegisterTs    int64                  `protobuf:"varint,13,opt,name=register_ts,json=registerTs,proto3" json:"register_ts,omitempty"`   // timestamp подписанной регистрации
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state          protoimpl.MessageState `protogen:"open.v1"`
+	Id             uint32                 `protobuf:"varint,1,opt,name=id,proto3" json:"id,omitempty"`
+	Address        string                 `protobuf:"bytes,2,opt,name=address,proto3" json:"address,omitempty"`                      // UDP/TLS адрес для трафика
+	PublicKey      []byte                 `protobuf:"bytes,3,opt,name=public_key,json=publicKey,proto3" json:"public_key,omitempty"` // ed25519
+	X25519Pub      []byte                 `protobuf:"bytes,4,opt,name=x25519_pub,json=x25519Pub,proto3" json:"x25519_pub,omitempty"` // X25519
+	NodeType       string                 `protobuf:"bytes,5,opt,name=node_type,json=nodeType,proto3" json:"node_type,omitempty"`
+	Active         bool                   `protobuf:"varint,6,opt,name=active,proto3" json:"active,omitempty"`
+	Country        string                 `protobuf:"bytes,7,opt,name=country,proto3" json:"country,omitempty"`
+	City           string                 `protobuf:"bytes,8,opt,name=city,proto3" json:"city,omitempty"`
+	Load           float64                `protobuf:"fixed64,9,opt,name=load,proto3" json:"load,omitempty"`
+	LastSeen       int64                  `protobuf:"varint,10,opt,name=last_seen,json=lastSeen,proto3" json:"last_seen,omitempty"`
+	GrpcAddress    string                 `protobuf:"bytes,11,opt,name=grpc_address,json=grpcAddress,proto3" json:"grpc_address,omitempty"`          // gRPC адрес узла (gossip, регистрация)
+	RegisterSig    []byte                 `protobuf:"bytes,12,opt,name=register_sig,json=registerSig,proto3" json:"register_sig,omitempty"`          // ed25519-подпись узла своей регистрации
+	RegisterTs     int64                  `protobuf:"varint,13,opt,name=register_ts,json=registerTs,proto3" json:"register_ts,omitempty"`            // timestamp подписанной регистрации
+	TlsFingerprint []byte                 `protobuf:"bytes,14,opt,name=tls_fingerprint,json=tlsFingerprint,proto3" json:"tls_fingerprint,omitempty"` // SHA-256 TLS-сертификата узла (пиннинг)
+	RotationSig    []byte                 `protobuf:"bytes,15,opt,name=rotation_sig,json=rotationSig,proto3" json:"rotation_sig,omitempty"`          // подпись СТАРОГО ключа при ротации ключей
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *NodeInfo) Reset() {
@@ -161,20 +163,36 @@ func (x *NodeInfo) GetRegisterTs() int64 {
 	return 0
 }
 
+func (x *NodeInfo) GetTlsFingerprint() []byte {
+	if x != nil {
+		return x.TlsFingerprint
+	}
+	return nil
+}
+
+func (x *NodeInfo) GetRotationSig() []byte {
+	if x != nil {
+		return x.RotationSig
+	}
+	return nil
+}
+
 type RegisterRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	NodeId        uint32                 `protobuf:"varint,1,opt,name=node_id,json=nodeId,proto3" json:"node_id,omitempty"`
-	Address       string                 `protobuf:"bytes,2,opt,name=address,proto3" json:"address,omitempty"`
-	PublicKey     []byte                 `protobuf:"bytes,3,opt,name=public_key,json=publicKey,proto3" json:"public_key,omitempty"`
-	X25519Pub     []byte                 `protobuf:"bytes,4,opt,name=x25519_pub,json=x25519Pub,proto3" json:"x25519_pub,omitempty"`
-	Country       string                 `protobuf:"bytes,5,opt,name=country,proto3" json:"country,omitempty"`
-	City          string                 `protobuf:"bytes,6,opt,name=city,proto3" json:"city,omitempty"`
-	GrpcAddress   string                 `protobuf:"bytes,7,opt,name=grpc_address,json=grpcAddress,proto3" json:"grpc_address,omitempty"`
-	NodeType      string                 `protobuf:"bytes,8,opt,name=node_type,json=nodeType,proto3" json:"node_type,omitempty"` // текущая роль узла (entry/mid/exit)
-	Signature     []byte                 `protobuf:"bytes,9,opt,name=signature,proto3" json:"signature,omitempty"`               // ed25519-подпись узла (proof-of-ownership ключа)
-	Timestamp     int64                  `protobuf:"varint,10,opt,name=timestamp,proto3" json:"timestamp,omitempty"`             // время подписания (unix nanoseconds)
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state          protoimpl.MessageState `protogen:"open.v1"`
+	NodeId         uint32                 `protobuf:"varint,1,opt,name=node_id,json=nodeId,proto3" json:"node_id,omitempty"`
+	Address        string                 `protobuf:"bytes,2,opt,name=address,proto3" json:"address,omitempty"`
+	PublicKey      []byte                 `protobuf:"bytes,3,opt,name=public_key,json=publicKey,proto3" json:"public_key,omitempty"`
+	X25519Pub      []byte                 `protobuf:"bytes,4,opt,name=x25519_pub,json=x25519Pub,proto3" json:"x25519_pub,omitempty"`
+	Country        string                 `protobuf:"bytes,5,opt,name=country,proto3" json:"country,omitempty"`
+	City           string                 `protobuf:"bytes,6,opt,name=city,proto3" json:"city,omitempty"`
+	GrpcAddress    string                 `protobuf:"bytes,7,opt,name=grpc_address,json=grpcAddress,proto3" json:"grpc_address,omitempty"`
+	NodeType       string                 `protobuf:"bytes,8,opt,name=node_type,json=nodeType,proto3" json:"node_type,omitempty"`                    // текущая роль узла (entry/mid/exit)
+	Signature      []byte                 `protobuf:"bytes,9,opt,name=signature,proto3" json:"signature,omitempty"`                                  // ed25519-подпись узла (proof-of-ownership ключа)
+	Timestamp      int64                  `protobuf:"varint,10,opt,name=timestamp,proto3" json:"timestamp,omitempty"`                                // время подписания (unix nanoseconds)
+	RotationSig    []byte                 `protobuf:"bytes,11,opt,name=rotation_sig,json=rotationSig,proto3" json:"rotation_sig,omitempty"`          // подпись старого ключа при ротации (legit rotation)
+	TlsFingerprint []byte                 `protobuf:"bytes,12,opt,name=tls_fingerprint,json=tlsFingerprint,proto3" json:"tls_fingerprint,omitempty"` // SHA-256 TLS-сертификата (входит в подпись)
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *RegisterRequest) Reset() {
@@ -275,6 +293,20 @@ func (x *RegisterRequest) GetTimestamp() int64 {
 		return x.Timestamp
 	}
 	return 0
+}
+
+func (x *RegisterRequest) GetRotationSig() []byte {
+	if x != nil {
+		return x.RotationSig
+	}
+	return nil
+}
+
+func (x *RegisterRequest) GetTlsFingerprint() []byte {
+	if x != nil {
+		return x.TlsFingerprint
+	}
+	return nil
 }
 
 type RegisterResponse struct {
@@ -629,7 +661,7 @@ var File_directory_proto protoreflect.FileDescriptor
 
 const file_directory_proto_rawDesc = "" +
 	"\n" +
-	"\x0fdirectory.proto\x12\tdirectory\"\xed\x02\n" +
+	"\x0fdirectory.proto\x12\tdirectory\"\xb9\x03\n" +
 	"\bNodeInfo\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\rR\x02id\x12\x18\n" +
 	"\aaddress\x18\x02 \x01(\tR\aaddress\x12\x1d\n" +
@@ -647,7 +679,9 @@ const file_directory_proto_rawDesc = "" +
 	"\fgrpc_address\x18\v \x01(\tR\vgrpcAddress\x12!\n" +
 	"\fregister_sig\x18\f \x01(\fR\vregisterSig\x12\x1f\n" +
 	"\vregister_ts\x18\r \x01(\x03R\n" +
-	"registerTs\"\xac\x02\n" +
+	"registerTs\x12'\n" +
+	"\x0ftls_fingerprint\x18\x0e \x01(\fR\x0etlsFingerprint\x12!\n" +
+	"\frotation_sig\x18\x0f \x01(\fR\vrotationSig\"\xf8\x02\n" +
 	"\x0fRegisterRequest\x12\x17\n" +
 	"\anode_id\x18\x01 \x01(\rR\x06nodeId\x12\x18\n" +
 	"\aaddress\x18\x02 \x01(\tR\aaddress\x12\x1d\n" +
@@ -661,7 +695,9 @@ const file_directory_proto_rawDesc = "" +
 	"\tnode_type\x18\b \x01(\tR\bnodeType\x12\x1c\n" +
 	"\tsignature\x18\t \x01(\fR\tsignature\x12\x1c\n" +
 	"\ttimestamp\x18\n" +
-	" \x01(\x03R\ttimestamp\"F\n" +
+	" \x01(\x03R\ttimestamp\x12!\n" +
+	"\frotation_sig\x18\v \x01(\fR\vrotationSig\x12'\n" +
+	"\x0ftls_fingerprint\x18\f \x01(\fR\x0etlsFingerprint\"F\n" +
 	"\x10RegisterResponse\x12\x18\n" +
 	"\asuccess\x18\x01 \x01(\bR\asuccess\x12\x18\n" +
 	"\amessage\x18\x02 \x01(\tR\amessage\"{\n" +

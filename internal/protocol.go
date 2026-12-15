@@ -4,10 +4,12 @@ import (
 	"crypto/ecdh"
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/tls"
 	"encoding/binary"
 	"errors"
 	"io"
 	"math"
+	"sync"
 	"time"
 
 	"golang.org/x/crypto/chacha20poly1305"
@@ -124,13 +126,19 @@ func (p *Packet) NextHopID() (uint32, bool) {
 
 // ---------- Node identity ----------
 
-// NodeIdentity — долговременные ключи узла. Публичные части передаются
-// в реестре, приватные используются для handshake.
+// NodeIdentity — ключи узла. Публичные части передаются в реестре,
+// приватные используются для handshake и подписей. Потокобезопасен:
+// ключи могут ротироваться на лету (Rotate), читатели берут снимок
+// через аксессоры под RLock.
 type NodeIdentity struct {
+	mu         sync.RWMutex
 	X25519Priv [32]byte
 	X25519Pub  [32]byte
 	EdPriv     ed25519.PrivateKey
 	EdPub      ed25519.PublicKey
+	prevEd     ed25519.PrivateKey // предыдущий ed25519-ключ (для подписи ротации)
+	cert       tls.Certificate    // TLS-сертификат узла (стабилен между ротациями)
+	certFP     [32]byte           // его SHA-256 отпечаток
 }
 
 func GenerateNodeIdentity() (*NodeIdentity, error) {
@@ -143,6 +151,81 @@ func GenerateNodeIdentity() (*NodeIdentity, error) {
 		return nil, err
 	}
 	return &NodeIdentity{X25519Priv: xPriv, X25519Pub: xPub, EdPriv: edPriv, EdPub: edPub}, nil
+}
+
+// SetCert привязывает TLS-сертификат к идентичности узла.
+func (id *NodeIdentity) SetCert(cert tls.Certificate) {
+	id.mu.Lock()
+	defer id.mu.Unlock()
+	id.cert = cert
+	if cert.Leaf != nil {
+		id.certFP = CertFingerprint(cert.Leaf)
+	}
+}
+
+func (id *NodeIdentity) X25519Keys() ([32]byte, [32]byte) {
+	id.mu.RLock()
+	defer id.mu.RUnlock()
+	return id.X25519Priv, id.X25519Pub
+}
+
+func (id *NodeIdentity) X25519PubKey() [32]byte {
+	id.mu.RLock()
+	defer id.mu.RUnlock()
+	return id.X25519Pub
+}
+
+func (id *NodeIdentity) EdKeys() (ed25519.PublicKey, ed25519.PrivateKey) {
+	id.mu.RLock()
+	defer id.mu.RUnlock()
+	return id.EdPub, id.EdPriv
+}
+
+func (id *NodeIdentity) CertFP() [32]byte {
+	id.mu.RLock()
+	defer id.mu.RUnlock()
+	return id.certFP
+}
+
+// CertInfo возвращает TLS-сертификат узла и его отпечаток.
+func (id *NodeIdentity) CertInfo() (tls.Certificate, [32]byte) {
+	id.mu.RLock()
+	defer id.mu.RUnlock()
+	return id.cert, id.certFP
+}
+
+// Rotate генерирует новую пару ключей X25519+ed25519. Предыдущий ed25519-ключ
+// сохраняется для подписи новой регистрации (rotation_sig): получатели
+// могут отличить легитимную ротацию от захвата чужого ID.
+func (id *NodeIdentity) Rotate() error {
+	id.mu.Lock()
+	defer id.mu.Unlock()
+	xPriv, xPub, err := GenerateX25519Keypair()
+	if err != nil {
+		return err
+	}
+	edPub, edPriv, err := GenerateEd25519Keypair()
+	if err != nil {
+		return err
+	}
+	id.prevEd = id.EdPriv
+	id.EdPriv, id.EdPub = edPriv, edPub
+	id.X25519Priv, id.X25519Pub = xPriv, xPub
+	return nil
+}
+
+// SignRegistration подписывает данные регистрации текущим ключом (regSig)
+// и, если была ротация, прежним ключом (rotSig).
+func (id *NodeIdentity) SignRegistration(nodeID uint32, address, grpcAddr string, ts int64) ([]byte, []byte) {
+	id.mu.RLock()
+	defer id.mu.RUnlock()
+	data := RegisterSigData(nodeID, address, grpcAddr, id.EdPub, id.X25519Pub, id.certFP, ts)
+	regSig := Sign(id.EdPriv, data)
+	var rotSig []byte
+	if id.prevEd != nil {
+		rotSig = Sign(id.prevEd, data)
+	}
+	return regSig, rotSig
 }
 
 // ---------- Crypto ----------
@@ -171,6 +254,12 @@ func SharedSecret(priv, pub [32]byte) ([32]byte, error) {
 	return out, nil
 }
 
+// EncryptLayer шифрует данные XChaCha20-Poly1305 со случайным 24-байтовым
+// (192-битным) nonce. Это осознанный выбор вместо счётчикного nonce из
+// 12-байтового ChaCha20-Poly1305: для 192-битных nonce вероятность коллизии
+// пренебрежимо мала (~2^-96 при 2^64 сообщениях на ключ), поэтому
+// состояние счётчика не нужно, а ошибка в его поддержке была бы фатальна
+// (повтор nonce под ключом ломает аутентичность AEAD полностью).
 func EncryptLayer(key []byte, data []byte) ([]byte, error) {
 	aead, err := chacha20poly1305.NewX(key)
 	if err != nil {
@@ -224,8 +313,10 @@ func randomBytes(n int) ([]byte, error) {
 // RegisterSigData — каноничные данные регистрации узла. Узел подписывает
 // их своим ed25519-ключом, получатели проверяют владение ключом
 // (proof-of-ownership) при каждой принятой записи реестра.
-func RegisterSigData(nodeID uint32, address, grpcAddr string, edPub ed25519.PublicKey, x25519Pub [32]byte, ts int64) []byte {
-	buf := make([]byte, 0, 4+len(address)+1+len(grpcAddr)+1+32+32+8)
+// Отпечаток TLS-сертификата входит в подпись: пиннинг нельзя подменить,
+// подменив только gossip-запись.
+func RegisterSigData(nodeID uint32, address, grpcAddr string, edPub ed25519.PublicKey, x25519Pub [32]byte, tlsFP [32]byte, ts int64) []byte {
+	buf := make([]byte, 0, 4+len(address)+1+len(grpcAddr)+1+32+32+32+8)
 	buf = binary.BigEndian.AppendUint32(buf, nodeID)
 	buf = append(buf, address...)
 	buf = append(buf, 0)
@@ -233,6 +324,7 @@ func RegisterSigData(nodeID uint32, address, grpcAddr string, edPub ed25519.Publ
 	buf = append(buf, 0)
 	buf = append(buf, edPub...)
 	buf = append(buf, x25519Pub[:]...)
+	buf = append(buf, tlsFP[:]...)
 	buf = binary.BigEndian.AppendUint64(buf, uint64(ts))
 	return buf
 }

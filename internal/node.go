@@ -13,7 +13,7 @@ import (
 	"trn/proto/directory"
 
 	"google.golang.org/grpc"
-	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/credentials"
 )
 
 type NodeRole string
@@ -75,6 +75,7 @@ type baseModule struct {
 	identity  *NodeIdentity
 	store     *SessionStore
 	addrMap   *AddrMap
+	pins      *PinStore
 	transport string
 	certFile  string
 	keyFile   string
@@ -85,9 +86,20 @@ type baseModule struct {
 
 func (b *baseModule) start(addr string) error {
 	if b.transport == "tls" {
-		cert, err := tls.LoadX509KeyPair(b.certFile, b.keyFile)
-		if err != nil {
-			return err
+		// Сертификат: из конфигурации или идентичность узла
+		// (самоподписанный, с персистентным отпечатком).
+		var cert tls.Certificate
+		var err error
+		if b.certFile != "" && b.keyFile != "" {
+			cert, err = tls.LoadX509KeyPair(b.certFile, b.keyFile)
+		} else {
+			if b.identity == nil {
+				return errors.New("tls transport requires node identity certificate")
+			}
+			cert, _ = b.identity.CertInfo()
+			if cert.Leaf == nil {
+				return errors.New("node identity has no TLS certificate")
+			}
 		}
 		config := &tls.Config{Certificates: []tls.Certificate{cert}}
 		listener, err := tls.Listen("tcp", addr, config)
@@ -172,12 +184,12 @@ func (b *baseModule) handleTLS(conn net.Conn) {
 }
 
 // dialAndWrite отправляет данные на адрес с учётом настроенного транспорта.
+// TLS-соединения проверяют отпечаток сертификата узла по PinStore.
 func (b *baseModule) dialAndWrite(addr string, data []byte) error {
 	var conn net.Conn
 	var err error
 	if b.transport == "tls" {
-		// MVP: сертификаты самоподписанные, проверка отключена.
-		conn, err = tls.Dial("tcp", addr, &tls.Config{InsecureSkipVerify: true})
+		conn, err = tls.Dial("tcp", addr, ClientTLSConfig(b.pins, addr))
 	} else {
 		conn, err = net.Dial("udp", addr)
 	}
@@ -207,7 +219,8 @@ func (b *baseModule) processInit(pkt *Packet, init *HandshakeInit) (*HandshakeIn
 	if err != nil {
 		return nil, err
 	}
-	sec, err := SharedSecret(b.identity.X25519Priv, init.ClientXPub)
+	xPriv, _ := b.identity.X25519Keys()
+	sec, err := SharedSecret(xPriv, init.ClientXPub)
 	if err != nil {
 		return nil, err
 	}
@@ -334,7 +347,7 @@ type EntryModule struct {
 	handshakeLimiter *rateLimiter
 }
 
-func NewEntryModule(store *SessionStore, addrMap *AddrMap, nodeID uint32, identity *NodeIdentity, transport, certFile, keyFile string) *EntryModule {
+func NewEntryModule(store *SessionStore, addrMap *AddrMap, pins *PinStore, nodeID uint32, identity *NodeIdentity, transport, certFile, keyFile string) *EntryModule {
 	e := &EntryModule{
 		baseModule: baseModule{
 			role:      RoleEntry,
@@ -342,6 +355,7 @@ func NewEntryModule(store *SessionStore, addrMap *AddrMap, nodeID uint32, identi
 			identity:  identity,
 			store:     store,
 			addrMap:   addrMap,
+			pins:      pins,
 			transport: transport,
 			certFile:  certFile,
 			keyFile:   keyFile,
@@ -418,13 +432,14 @@ type MidModule struct {
 	baseModule
 }
 
-func NewMidModule(store *SessionStore, addrMap *AddrMap, nodeID uint32, identity *NodeIdentity, transport, certFile, keyFile string) *MidModule {
+func NewMidModule(store *SessionStore, addrMap *AddrMap, pins *PinStore, nodeID uint32, identity *NodeIdentity, transport, certFile, keyFile string) *MidModule {
 	m := &MidModule{baseModule: baseModule{
 		role:      RoleMid,
 		nodeID:    nodeID,
 		identity:  identity,
 		store:     store,
 		addrMap:   addrMap,
+		pins:      pins,
 		transport: transport,
 		certFile:  certFile,
 		keyFile:   keyFile,
@@ -493,7 +508,7 @@ type ExitModule struct {
 	frags      map[uint32]map[byte]map[byte][]byte // sid -> группа -> индекс -> данные
 }
 
-func NewExitModule(store *SessionStore, addrMap *AddrMap, nodeID uint32, identity *NodeIdentity, targetAddr, transport, certFile, keyFile string) *ExitModule {
+func NewExitModule(store *SessionStore, addrMap *AddrMap, pins *PinStore, nodeID uint32, identity *NodeIdentity, targetAddr, transport, certFile, keyFile string) *ExitModule {
 	x := &ExitModule{
 		baseModule: baseModule{
 			role:      RoleExit,
@@ -501,6 +516,7 @@ func NewExitModule(store *SessionStore, addrMap *AddrMap, nodeID uint32, identit
 			identity:  identity,
 			store:     store,
 			addrMap:   addrMap,
+			pins:      pins,
 			transport: transport,
 			certFile:  certFile,
 			keyFile:   keyFile,
@@ -548,7 +564,8 @@ func (x *ExitModule) handleHandshake(pkt *Packet) error {
 		SessionID: init.SessionID,
 		Bundles:   init.Bundles, // включает бандлы entry, mid и свой
 	}
-	ack.Signature = Sign(x.identity.EdPriv, ack.SigData())
+	_, xEdPriv := x.identity.EdKeys()
+	ack.Signature = Sign(xEdPriv, ack.SigData())
 	pos := RoutePosition(pkt.RouteVector, x.nodeID)
 	if pos == 0 {
 		return errors.New("exit is first hop, no path back")
@@ -755,6 +772,8 @@ type UniversalNode struct {
 	initialRole  string
 	country      string
 	city         string
+	pins         *PinStore
+	keyRotation  time.Duration // период ротации ключей узла
 }
 
 func NewUniversalNode(cfg *Config) *UniversalNode {
@@ -765,15 +784,26 @@ func NewUniversalNode(cfg *Config) *UniversalNode {
 	if err != nil {
 		log.Fatalf("[Node %d] identity generation failed: %v", cfg.NodeID, err)
 	}
+	// TLS-сертификат узла: из конфига или персистентный автосгенерированный.
+	// Отпечаток входит в подпись регистрации и пиннится-peers.
+	cert, err := LoadOrGenerateCert(cfg.NodeID, cfg.CertFile, cfg.KeyFile)
+	if err != nil {
+		log.Fatalf("[Node %d] TLS certificate failed: %v", cfg.NodeID, err)
+	}
+	identity.SetCert(cert)
+
 	store := NewSessionStore()
 	reg := NewRegistry()
 	addrMap := NewAddrMap()
+	pins := NewPinStore()
+	reg.SetPinStore(pins)
 
-	entryMod := NewEntryModule(store, addrMap, cfg.NodeID, identity, cfg.Transport, cfg.CertFile, cfg.KeyFile)
-	midMod := NewMidModule(store, addrMap, cfg.NodeID, identity, cfg.Transport, cfg.CertFile, cfg.KeyFile)
-	exitMod := NewExitModule(store, addrMap, cfg.NodeID, identity, cfg.ExitAddr, cfg.Transport, cfg.CertFile, cfg.KeyFile)
+	entryMod := NewEntryModule(store, addrMap, pins, cfg.NodeID, identity, cfg.Transport, cfg.CertFile, cfg.KeyFile)
+	midMod := NewMidModule(store, addrMap, pins, cfg.NodeID, identity, cfg.Transport, cfg.CertFile, cfg.KeyFile)
+	exitMod := NewExitModule(store, addrMap, pins, cfg.NodeID, identity, cfg.ExitAddr, cfg.Transport, cfg.CertFile, cfg.KeyFile)
 
-	grpcSrv := grpc.NewServer()
+	// gRPC с TLS: метаданные реестра шифруются, идентичность пинится
+	grpcSrv := grpc.NewServer(grpc.Creds(credentials.NewServerTLSFromCert(&cert)))
 	node := &UniversalNode{
 		currentRole:  RoleIdle,
 		modules:      map[NodeRole]Module{RoleEntry: entryMod, RoleMid: midMod, RoleExit: exitMod},
@@ -794,8 +824,10 @@ func NewUniversalNode(cfg *Config) *UniversalNode {
 		initialRole:  cfg.InitialRole,
 		country:      cfg.Country,
 		city:         cfg.City,
+		pins:         pins,
+		keyRotation:  cfg.keyRotation,
 	}
-	node.discovery = NewDiscovery(node.nodeID, node.publicAddr, node.grpcAddr, node.registry, identity)
+	node.discovery = NewDiscovery(node.nodeID, node.publicAddr, node.grpcAddr, node.registry, identity, pins)
 	directory.RegisterDirectoryServer(grpcSrv, node)
 	return node
 }
@@ -818,7 +850,7 @@ func (n *UniversalNode) Start() error {
 	go n.discovery.Start()
 
 	// Запускаем gossip
-	n.gossip = NewGossip(n.nodeID, n.registry, []string{})
+	n.gossip = NewGossip(n.nodeID, n.registry, n.pins, []string{})
 
 	// Активируем роль (если вручную задана) или ждём автоназначения
 	if n.initialRole != "" {
@@ -841,6 +873,7 @@ func (n *UniversalNode) Start() error {
 	go n.announceLoop()
 	go n.sessionCleanupLoop()
 	go n.bootstrapPeers()
+	go n.rotationLoop(n.keyRotation)
 	return nil
 }
 
@@ -861,21 +894,23 @@ func (n *UniversalNode) selfInfoLocked(role NodeRole) *NodeInfo {
 		nodeType = string(role)
 	}
 	ts := time.Now().UnixNano()
+	edPub, _ := n.identity.EdKeys()
+	_, xPub := n.identity.X25519Keys()
 	info := &NodeInfo{
 		ID:        n.nodeID,
 		Address:   n.publicAddr,
 		GrpcAddr:  n.grpcAddr,
-		PublicKey: n.identity.EdPub,
-		X25519Pub: n.identity.X25519Pub,
+		PublicKey: edPub,
+		X25519Pub: xPub,
 		NodeType:  nodeType,
 		Active:    true,
 		Country:   n.country,
 		City:      n.city,
 		LastSeen:  time.Now(),
 		RegTS:     ts,
+		TlsFP:     n.identity.CertFP(),
 	}
-	info.RegSig = Sign(n.identity.EdPriv,
-		RegisterSigData(info.ID, info.Address, info.GrpcAddr, info.PublicKey, info.X25519Pub, ts))
+	info.RegSig, info.RotationSig = n.identity.SignRegistration(n.nodeID, info.Address, info.GrpcAddr, ts)
 	return info
 }
 
@@ -927,7 +962,7 @@ func (n *UniversalNode) announceOnce() {
 }
 
 func (n *UniversalNode) pushRegister(addr string) error {
-	conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(credentials.NewTLS(ClientTLSConfig(n.pins, addr))))
 	if err != nil {
 		return err
 	}
@@ -936,16 +971,18 @@ func (n *UniversalNode) pushRegister(addr string) error {
 	defer cancel()
 	info := n.selfInfo()
 	resp, err := directory.NewDirectoryClient(conn).RegisterNode(ctx, &directory.RegisterRequest{
-		NodeId:      info.ID,
-		Address:     info.Address,
-		GrpcAddress: info.GrpcAddr,
-		PublicKey:   info.PublicKey,
-		X25519Pub:   info.X25519Pub[:],
-		Country:     info.Country,
-		City:        info.City,
-		NodeType:    info.NodeType,
-		Signature:   info.RegSig,
-		Timestamp:   info.RegTS,
+		NodeId:         info.ID,
+		Address:        info.Address,
+		GrpcAddress:    info.GrpcAddr,
+		PublicKey:      info.PublicKey,
+		X25519Pub:      info.X25519Pub[:],
+		Country:        info.Country,
+		City:           info.City,
+		NodeType:       info.NodeType,
+		Signature:      info.RegSig,
+		Timestamp:      info.RegTS,
+		RotationSig:    info.RotationSig,
+		TlsFingerprint: info.TlsFP[:],
 	})
 	if err != nil {
 		return err
@@ -957,7 +994,7 @@ func (n *UniversalNode) pushRegister(addr string) error {
 }
 
 func (n *UniversalNode) pullRegistry(addr string) error {
-	conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(credentials.NewTLS(ClientTLSConfig(n.pins, addr))))
 	if err != nil {
 		return err
 	}
@@ -969,11 +1006,31 @@ func (n *UniversalNode) pullRegistry(addr string) error {
 		return err
 	}
 	other := NewRegistry()
+	other.SetPinStore(n.pins)
 	for _, pb := range resp.Nodes {
 		other.AddOrUpdate(FromProto(pb))
 	}
 	n.registry.Merge(other)
 	return nil
+}
+
+// rotationLoop периодически ротирует ключи узла (X25519 + ed25519).
+// Новая регистрация подписывается обоими ключами: получатели принимают
+// ротацию как легитимную и отклоняют захват ID.
+func (n *UniversalNode) rotationLoop(interval time.Duration) {
+	if interval <= 0 {
+		return
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for range ticker.C {
+		if err := n.identity.Rotate(); err != nil {
+			log.Printf("[Node %d] key rotation failed: %v", n.nodeID, err)
+			continue
+		}
+		log.Printf("[Node %d] identity keys rotated (new registration signed by previous key)", n.nodeID)
+		n.registry.AddOrUpdate(n.selfInfo())
+	}
 }
 
 func (n *UniversalNode) assignRole() {
@@ -1057,19 +1114,23 @@ func (n *UniversalNode) RegisterNode(ctx context.Context, req *directory.Registe
 	if nodeType == "" {
 		nodeType = "idle" // mergeInfo сохранит известную роль узла
 	}
+	var tlsFP [32]byte
+	copy(tlsFP[:], req.TlsFingerprint)
 	info := &NodeInfo{
-		ID:        req.NodeId,
-		Address:   req.Address,
-		GrpcAddr:  req.GrpcAddress,
-		PublicKey: req.PublicKey,
-		X25519Pub: x25519,
-		NodeType:  nodeType,
-		Active:    true,
-		Country:   req.Country,
-		City:      req.City,
-		LastSeen:  time.Now(),
-		RegSig:    req.Signature,
-		RegTS:     req.Timestamp,
+		ID:          req.NodeId,
+		Address:     req.Address,
+		GrpcAddr:    req.GrpcAddress,
+		PublicKey:   req.PublicKey,
+		X25519Pub:   x25519,
+		NodeType:    nodeType,
+		Active:      true,
+		Country:     req.Country,
+		City:        req.City,
+		LastSeen:    time.Now(),
+		RegSig:      req.Signature,
+		RegTS:       req.Timestamp,
+		TlsFP:       tlsFP,
+		RotationSig: req.RotationSig,
 	}
 	// AddRemote проверяет ed25519-подпись (proof-of-ownership ключа)
 	// и отклоняет захват чужого ID активным узлом.

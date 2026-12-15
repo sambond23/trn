@@ -5,6 +5,8 @@ bin/
 # Сертификаты
 cert.pem
 key.pem
+trn_tls_*.crt
+trn_tls_*.key
 
 # IDE
 .idea/

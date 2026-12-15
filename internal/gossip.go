@@ -9,7 +9,7 @@ import (
 	"trn/proto/directory"
 
 	"google.golang.org/grpc"
-	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/credentials"
 )
 
 const maxGossipPeers = 32
@@ -18,14 +18,16 @@ type Gossip struct {
 	mu       sync.RWMutex
 	nodeID   uint32
 	registry *Registry
+	pins     *PinStore
 	peers    []string // gRPC-адреса пиров
 	stopCh   chan struct{}
 }
 
-func NewGossip(nodeID uint32, reg *Registry, bootPeers []string) *Gossip {
+func NewGossip(nodeID uint32, reg *Registry, pins *PinStore, bootPeers []string) *Gossip {
 	g := &Gossip{
 		nodeID:   nodeID,
 		registry: reg,
+		pins:     pins,
 		peers:    bootPeers,
 		stopCh:   make(chan struct{}),
 	}
@@ -89,7 +91,7 @@ func (g *Gossip) gossipOnce() {
 	}
 	idx := rand.Intn(len(peers))
 	peerAddr := peers[idx]
-	conn, err := grpc.NewClient(peerAddr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	conn, err := grpc.NewClient(peerAddr, grpc.WithTransportCredentials(credentials.NewTLS(ClientTLSConfig(g.pins, peerAddr))))
 	if err != nil {
 		log.Printf("[Gossip] dial %s failed: %v", peerAddr, err)
 		return

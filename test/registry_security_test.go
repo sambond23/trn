@@ -19,7 +19,7 @@ func TestRegisterSignatureRequired(t *testing.T) {
 
 	reg := internal.NewRegistry()
 	ts := time.Now().UnixNano()
-	sig := internal.Sign(edPriv, internal.RegisterSigData(7, "1.2.3.4:4433", "1.2.3.4:50051", edPub, xPub, ts))
+	sig := internal.Sign(edPriv, internal.RegisterSigData(7, "1.2.3.4:4433", "1.2.3.4:50051", edPub, xPub, [32]byte{}, ts))
 
 	// Валидная подписанная регистрация принимается
 	good := &internal.NodeInfo{
@@ -64,7 +64,7 @@ func TestKeyCollisionRejected(t *testing.T) {
 
 	// Узел 42 активен с ключом 1
 	ts1 := time.Now().UnixNano()
-	sig1 := internal.Sign(edPriv1, internal.RegisterSigData(42, "a:1", "a:2", edPub1, xPub1, ts1))
+	sig1 := internal.Sign(edPriv1, internal.RegisterSigData(42, "a:1", "a:2", edPub1, xPub1, [32]byte{}, ts1))
 	reg.AddRemote(&internal.NodeInfo{
 		ID: 42, Address: "a:1", GrpcAddr: "a:2", PublicKey: edPub1, X25519Pub: xPub1,
 		NodeType: "exit", Active: true, LastSeen: time.Now(), RegSig: sig1, RegTS: ts1,
@@ -72,7 +72,7 @@ func TestKeyCollisionRejected(t *testing.T) {
 
 	// Атакующий пытается захватить ID 42 своим ключом 2
 	ts2 := time.Now().UnixNano()
-	sig2 := internal.Sign(edPriv2, internal.RegisterSigData(42, "evil:1", "evil:2", edPub2, xPub2, ts2))
+	sig2 := internal.Sign(edPriv2, internal.RegisterSigData(42, "evil:1", "evil:2", edPub2, xPub2, [32]byte{}, ts2))
 	attacker := &internal.NodeInfo{
 		ID: 42, Address: "evil:1", GrpcAddr: "evil:2", PublicKey: edPub2, X25519Pub: xPub2,
 		NodeType: "exit", Active: true, LastSeen: time.Now().Add(time.Second), RegSig: sig2, RegTS: ts2,
@@ -99,7 +99,7 @@ func TestSkeletonEntriesCannotHijackAddress(t *testing.T) {
 	reg := internal.NewRegistry()
 
 	ts := time.Now().UnixNano()
-	sig := internal.Sign(edPriv, internal.RegisterSigData(42, "real:1", "real:2", edPub, xPub, ts))
+	sig := internal.Sign(edPriv, internal.RegisterSigData(42, "real:1", "real:2", edPub, xPub, [32]byte{}, ts))
 	reg.AddRemote(&internal.NodeInfo{
 		ID: 42, Address: "real:1", GrpcAddr: "real:2", PublicKey: edPub, X25519Pub: xPub,
 		NodeType: "entry", Active: true, LastSeen: time.Now(), RegSig: sig, RegTS: ts,

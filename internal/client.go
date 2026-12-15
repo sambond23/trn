@@ -14,7 +14,7 @@ import (
 	"trn/proto/directory"
 
 	"google.golang.org/grpc"
-	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/credentials"
 )
 
 const (
@@ -27,6 +27,7 @@ const (
 
 type TRNClient struct {
 	registry     *Registry
+	pins         *PinStore
 	bootNodes    []string
 	selectedExit uint32
 	session      *Session
@@ -38,6 +39,7 @@ type TRNClient struct {
 func NewTRNClient(cfg *Config) *TRNClient {
 	c := &TRNClient{
 		registry:  NewRegistry(),
+		pins:      NewPinStore(),
 		bootNodes: cfg.BootNodes,
 		pktCh:     make(chan *Packet, 64),
 	}
@@ -48,7 +50,7 @@ func NewTRNClient(cfg *Config) *TRNClient {
 }
 
 // Connect открывает локальный UDP-сокет (на него приходят ACK и ответы)
-// и загружает реестр сети через gRPC от bootstrap-узлов.
+// и загружает реестр сети через gRPC (TLS + пиннинг) от bootstrap-узлов.
 func (c *TRNClient) Connect() error {
 	conn, err := net.ListenUDP("udp", &net.UDPAddr{Port: 0})
 	if err != nil {
@@ -60,10 +62,20 @@ func (c *TRNClient) Connect() error {
 	if len(c.bootNodes) == 0 {
 		return errors.New("no boot nodes configured (boot_nodes)")
 	}
+	if err := c.refreshRegistry(); err != nil {
+		return err
+	}
+	return nil
+}
+
+// refreshRegistry актуализирует реестр из bootstrap-узлов. Вызывается
+// при подключении и перед каждой новой сессией: ключи узлов могли
+// ротироваться с момента последней загрузки.
+func (c *TRNClient) refreshRegistry() error {
 	var lastErr error
 	loaded := false
 	for _, addr := range c.bootNodes {
-		gconn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+		gconn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(credentials.NewTLS(ClientTLSConfig(c.pins, addr))))
 		if err != nil {
 			lastErr = err
 			continue
@@ -87,11 +99,15 @@ func (c *TRNClient) Connect() error {
 				continue
 			}
 			c.registry.AddOrUpdate(info)
+			// Доверенный TLS-отпечаток из подписанной записи перезаписывает TOFU-пин
+			if info.TlsFP != [32]byte{} {
+				c.pins.Add(info.GrpcAddr, info.TlsFP)
+			}
 			accepted++
 		}
 		gconn.Close()
 		log.Printf("[Client] loaded %d nodes from %s (%d accepted)", len(resp.Nodes), addr, accepted)
-		if len(resp.Nodes) > 0 {
+		if accepted > 0 {
 			loaded = true
 			break
 		}
@@ -333,9 +349,24 @@ func (c *TRNClient) encryptOnion(data []byte) ([]byte, error) {
 }
 
 func (c *TRNClient) SendData(data []byte) error {
+	err := c.sendWithSession(data)
+	if err != nil && c.session != nil {
+		// Ключи сессии устарели (например, узел ротировал ключи):
+		// следующая отправка выполнит новый handshake со свежим реестром.
+		log.Printf("[Client] session error (%v), re-handshake on next send", err)
+		c.session = nil
+	}
+	return err
+}
+
+func (c *TRNClient) sendWithSession(data []byte) error {
 	// Новая сессия: или первый запуск, или израсходованы FragmentID
 	// (1 байт: ~85 трёхфрагментных сообщений на сессию).
 	if c.session == nil || c.msgSeq >= 85 {
+		// Реестр мог устареть (ротация ключей, смена состава сети)
+		if err := c.refreshRegistry(); err != nil {
+			log.Printf("[Client] registry refresh failed (using cached): %v", err)
+		}
 		route, err := c.BuildRoute()
 		if err != nil {
 			return err

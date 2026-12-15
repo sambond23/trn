@@ -9,7 +9,7 @@ import (
 	"trn/proto/directory"
 
 	"google.golang.org/grpc"
-	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/credentials"
 )
 
 const (
@@ -22,17 +22,19 @@ type Discovery struct {
 	grpcAddr   string // gRPC адрес узла
 	identity   *NodeIdentity
 	registry   *Registry
+	pins       *PinStore
 	stopCh     chan struct{}
 	localPorts []string // порты для проверки localhost
 }
 
-func NewDiscovery(nodeID uint32, udpAddr, grpcAddr string, reg *Registry, identity *NodeIdentity) *Discovery {
+func NewDiscovery(nodeID uint32, udpAddr, grpcAddr string, reg *Registry, identity *NodeIdentity, pins *PinStore) *Discovery {
 	return &Discovery{
 		nodeID:     nodeID,
 		udpAddr:    udpAddr,
 		grpcAddr:   grpcAddr,
 		identity:   identity,
 		registry:   reg,
+		pins:       pins,
 		stopCh:     make(chan struct{}),
 		localPorts: []string{":50051", ":50052", ":50053", ":50054", ":50055"},
 	}
@@ -177,7 +179,7 @@ func (d *Discovery) scanLocalhost() {
 }
 
 func (d *Discovery) grpcCall(addr string, fn func(ctx context.Context, client directory.DirectoryClient) error) error {
-	conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(credentials.NewTLS(ClientTLSConfig(d.pins, addr))))
 	if err != nil {
 		return err
 	}
@@ -194,6 +196,7 @@ func (d *Discovery) pullRegistry(addr string) error {
 			return err
 		}
 		other := NewRegistry()
+		other.SetPinStore(d.pins)
 		for _, pb := range resp.Nodes {
 			other.AddOrUpdate(FromProto(pb))
 		}
@@ -204,16 +207,19 @@ func (d *Discovery) pullRegistry(addr string) error {
 
 func (d *Discovery) pushRegister(addr string) error {
 	ts := time.Now().UnixNano()
+	edPub, _ := d.identity.EdKeys()
+	_, xPub := d.identity.X25519Keys()
+	tlsFP := d.identity.CertFP()
 	req := &directory.RegisterRequest{
-		NodeId:      d.nodeID,
-		Address:     d.udpAddr,
-		GrpcAddress: d.grpcAddr,
-		PublicKey:   d.identity.EdPub,
-		X25519Pub:   d.identity.X25519Pub[:],
-		Timestamp:   ts,
+		NodeId:         d.nodeID,
+		Address:        d.udpAddr,
+		GrpcAddress:    d.grpcAddr,
+		PublicKey:      edPub,
+		X25519Pub:      xPub[:],
+		Timestamp:      ts,
+		TlsFingerprint: tlsFP[:],
 	}
-	req.Signature = Sign(d.identity.EdPriv,
-		RegisterSigData(req.NodeId, req.Address, req.GrpcAddress, req.PublicKey, d.identity.X25519Pub, ts))
+	req.Signature, req.RotationSig = d.identity.SignRegistration(req.NodeId, req.Address, req.GrpcAddress, ts)
 	return d.grpcCall(addr, func(ctx context.Context, client directory.DirectoryClient) error {
 		_, err := client.RegisterNode(ctx, req)
 		return err
