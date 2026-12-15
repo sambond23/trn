@@ -1,7 +1,8 @@
 boot_nodes:
   - "127.0.0.1:50051"
-  - "0.0.0.0:50051"
+  - "127.0.0.1:50052"
+  - "127.0.0.1:50053"
 exit_country: "US"
 transport: "udp"
-cert_file: "cert.pem"
-key_file: "key.pem"
+cert_file: ""
+key_file: ""

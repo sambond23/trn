@@ -9,13 +9,16 @@ import (
 	"trn/proto/directory"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
 )
+
+const maxGossipPeers = 32
 
 type Gossip struct {
 	mu       sync.RWMutex
 	nodeID   uint32
 	registry *Registry
-	peers    []string
+	peers    []string // gRPC-адреса пиров
 	stopCh   chan struct{}
 }
 
@@ -30,11 +33,15 @@ func NewGossip(nodeID uint32, reg *Registry, bootPeers []string) *Gossip {
 	return g
 }
 
+func (g *Gossip) Stop() { close(g.stopCh) }
+
 func (g *Gossip) loop() {
 	ticker := time.NewTicker(15 * time.Second)
+	defer ticker.Stop()
 	for {
 		select {
 		case <-ticker.C:
+			g.UpdatePeersFromRegistry()
 			g.gossipOnce()
 		case <-g.stopCh:
 			return
@@ -42,24 +49,58 @@ func (g *Gossip) loop() {
 	}
 }
 
+func (g *Gossip) UpdatePeersFromRegistry() {
+	nodes := g.registry.GetAllNodes()
+	if len(nodes) == 0 {
+		return
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	for _, node := range nodes {
+		if node.ID == g.nodeID || node.GrpcAddr == "" {
+			continue
+		}
+		g.addPeerLocked(node.GrpcAddr)
+	}
+}
+
+func (g *Gossip) addPeerLocked(addr string) {
+	for _, p := range g.peers {
+		if p == addr {
+			return
+		}
+	}
+	g.peers = append(g.peers, addr)
+	if len(g.peers) > maxGossipPeers {
+		// Оставляем последние (наиболее свежие) пиров
+		g.peers = g.peers[len(g.peers)-maxGossipPeers:]
+	}
+	log.Printf("[Gossip] added peer %s (total: %d)", addr, len(g.peers))
+}
+
 func (g *Gossip) gossipOnce() {
 	g.mu.RLock()
 	peers := make([]string, len(g.peers))
 	copy(peers, g.peers)
 	g.mu.RUnlock()
+
 	if len(peers) == 0 {
 		return
 	}
 	idx := rand.Intn(len(peers))
 	peerAddr := peers[idx]
-	conn, err := grpc.Dial(peerAddr, grpc.WithInsecure(), grpc.WithBlock(), grpc.WithTimeout(3*time.Second))
+	conn, err := grpc.NewClient(peerAddr, grpc.WithTransportCredentials(insecure.NewCredentials()))
 	if err != nil {
+		log.Printf("[Gossip] dial %s failed: %v", peerAddr, err)
 		return
 	}
 	defer conn.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
 	client := directory.NewDirectoryClient(conn)
-	resp, err := client.SyncRegistry(context.Background(), &directory.SyncRequest{NodeId: g.nodeID})
+	resp, err := client.SyncRegistry(ctx, &directory.SyncRequest{NodeId: g.nodeID})
 	if err != nil {
+		log.Printf("[Gossip] sync with %s failed: %v", peerAddr, err)
 		return
 	}
 	other := NewRegistry()
@@ -67,26 +108,25 @@ func (g *Gossip) gossipOnce() {
 		other.AddOrUpdate(FromProto(pb))
 	}
 	g.registry.Merge(other)
-	log.Printf("[Gossip] merged from %s", peerAddr)
+	log.Printf("[Gossip] merged from %s, registry size: %d", peerAddr, len(g.registry.GetAllNodes()))
 }
 
 func (g *Gossip) AddPeer(addr string) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	for _, p := range g.peers {
-		if p == addr {
-			return
-		}
-	}
-	g.peers = append(g.peers, addr)
+	g.addPeerLocked(addr)
 }
 
+// Merge сливает чужой реестр в свой, не затирая известные поля
+// (ключи, роль, адреса) более свежими пустыми значениями.
 func (r *Registry) Merge(other *Registry) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	for id, info := range other.nodes {
-		if existing, ok := r.nodes[id]; !ok || info.LastSeen.After(existing.LastSeen) {
+		if existing, ok := r.nodes[id]; !ok {
 			r.nodes[id] = info
+		} else if info.LastSeen.After(existing.LastSeen) {
+			r.nodes[id] = mergeInfo(existing, info)
 		}
 	}
 }

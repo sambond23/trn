@@ -13,14 +13,13 @@ func main() {
 	if err != nil {
 		log.Fatalf("config load: %v", err)
 	}
-	cli := internal.NewTRNClient(cfg.BootNodes, cfg.Transport, cfg.CertFile, cfg.KeyFile)
+	cli := internal.NewTRNClient(cfg)
 	if err := cli.Connect(); err != nil {
 		log.Fatalf("connect: %v", err)
 	}
-	if cfg.ExitCountry != "" {
-		if _, err := cli.SelectExit(cfg.ExitCountry); err != nil {
-			log.Fatalf("exit select: %v", err)
-		}
+	// ExitCountry может быть пустым — тогда узел выхода выбирается случайно.
+	if _, err := cli.SelectExit(cfg.ExitCountry); err != nil {
+		log.Fatalf("exit select: %v", err)
 	}
 	cli.Run()
 }

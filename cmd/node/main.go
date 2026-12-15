@@ -17,5 +17,5 @@ func main() {
 	if err := node.Start(); err != nil {
 		log.Fatalf("node start: %v", err)
 	}
-	select {} // бесконечное ожидание
+	select {}
 }

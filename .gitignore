@@ -1,0 +1,10 @@
+# Бинарники
+bin/
+*.exe
+
+# Сертификаты
+cert.pem
+key.pem
+
+# IDE
+.idea/

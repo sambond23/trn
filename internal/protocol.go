@@ -1,6 +1,7 @@
 package internal
 
 import (
+	"crypto/ecdh"
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/binary"
@@ -16,13 +17,25 @@ import (
 const (
 	Version = 0x03
 	MaxHops = 64
+
+	// SessionTTL — время жизни сессии и сессионных ключей на узлах.
+	SessionTTL = 1 * time.Hour
 )
 
 type Flags byte
 
 const (
-	FlagFragment Flags = 1 << 0
-	FlagLast     Flags = 1 << 1
+	FlagFragment  Flags = 1 << 0
+	FlagLast      Flags = 1 << 1
+	FlagHandshake Flags = 1 << 2 // HandshakeInit / HandshakeAck
+	FlagReturn    Flags = 1 << 3 // обратный путь: ответ целевого сервера к клиенту
+)
+
+// Параметры фрагментации: данные режутся на FragTotal частей,
+// восстановить их можно по любым FragThreshold частей.
+const (
+	FragTotal     byte = 3
+	FragThreshold byte = 2
 )
 
 type Packet struct {
@@ -69,6 +82,9 @@ func UnmarshalPacket(data []byte) (*Packet, error) {
 		TotalFragments: data[9],
 		PayloadLen:     binary.BigEndian.Uint16(data[10:12]),
 	}
+	if p.Version != Version {
+		return nil, errors.New("unsupported packet version")
+	}
 	routeLen := int(p.TotalHops) * 4
 	if len(data) < 16+routeLen+int(p.PayloadLen) {
 		return nil, io.ErrShortBuffer
@@ -78,35 +94,80 @@ func UnmarshalPacket(data []byte) (*Packet, error) {
 	return p, nil
 }
 
-func (p *Packet) GetCurrentNodeID() uint32 {
-	if int(p.HopIndex) >= len(p.RouteVector)/4 {
-		return 0
+// RouteID возвращает ID узла с позицией pos в маршруте пакета.
+func RouteID(routeVector []byte, pos int) (uint32, bool) {
+	if pos < 0 || (pos+1)*4 > len(routeVector) {
+		return 0, false
 	}
-	off := int(p.HopIndex) * 4
-	return binary.BigEndian.Uint32(p.RouteVector[off : off+4])
+	return binary.BigEndian.Uint32(routeVector[pos*4 : pos*4+4]), true
+}
+
+// RoutePosition ищет позицию узла id в векторе маршрута (-1, если узла нет).
+func RoutePosition(routeVector []byte, id uint32) int {
+	for off := 0; off+4 <= len(routeVector); off += 4 {
+		if binary.BigEndian.Uint32(routeVector[off:off+4]) == id {
+			return off / 4
+		}
+	}
+	return -1
+}
+
+func (p *Packet) GetCurrentNodeID() uint32 {
+	id, _ := RouteID(p.RouteVector, int(p.HopIndex))
+	return id
 }
 
 func (p *Packet) NextHopID() (uint32, bool) {
-	if p.HopIndex+1 >= p.TotalHops {
-		return 0, false
+	return RouteID(p.RouteVector, int(p.HopIndex)+1)
+}
+
+// ---------- Node identity ----------
+
+// NodeIdentity — долговременные ключи узла. Публичные части передаются
+// в реестре, приватные используются для handshake.
+type NodeIdentity struct {
+	X25519Priv [32]byte
+	X25519Pub  [32]byte
+	EdPriv     ed25519.PrivateKey
+	EdPub      ed25519.PublicKey
+}
+
+func GenerateNodeIdentity() (*NodeIdentity, error) {
+	xPriv, xPub, err := GenerateX25519Keypair()
+	if err != nil {
+		return nil, err
 	}
-	off := int(p.HopIndex+1) * 4
-	return binary.BigEndian.Uint32(p.RouteVector[off : off+4]), true
+	edPub, edPriv, err := GenerateEd25519Keypair()
+	if err != nil {
+		return nil, err
+	}
+	return &NodeIdentity{X25519Priv: xPriv, X25519Pub: xPub, EdPriv: edPriv, EdPub: edPub}, nil
 }
 
 // ---------- Crypto ----------
+
+// GenerateX25519Keypair генерирует корректный ключ X25519 через crypto/ecdh.
 func GenerateX25519Keypair() (priv, pub [32]byte, err error) {
-	if _, err := rand.Read(priv[:]); err != nil {
-		return [32]byte{}, [32]byte{}, err
+	k, err := ecdh.X25519().GenerateKey(rand.Reader)
+	if err != nil {
+		return priv, pub, err
 	}
-	curve25519.ScalarBaseMult(&pub, &priv)
+	copy(priv[:], k.Bytes())
+	copy(pub[:], k.PublicKey().Bytes())
 	return priv, pub, nil
 }
 
-func SharedSecret(priv, pub [32]byte) [32]byte {
-	var sec [32]byte
-	curve25519.ScalarMult(&sec, &priv, &pub)
-	return sec
+// SharedSecret — X25519 Диффи-Хеллман через curve25519.X25519:
+// в отличие от curve25519.ScalarMult корректно клипует скаляр и
+// защищён от атак на малые подгруппы.
+func SharedSecret(priv, pub [32]byte) ([32]byte, error) {
+	var out [32]byte
+	secret, err := curve25519.X25519(priv[:], pub[:])
+	if err != nil {
+		return out, err
+	}
+	copy(out[:], secret)
+	return out, nil
 }
 
 func EncryptLayer(key []byte, data []byte) ([]byte, error) {
@@ -135,7 +196,7 @@ func DecryptLayer(key []byte, ciphertext []byte) ([]byte, error) {
 	return aead.Open(nil, nonce, data, nil)
 }
 
-// GenerateEd25519Keypair возвращает (public, private, error) в правильном порядке
+// GenerateEd25519Keypair возвращает (public, private, error).
 func GenerateEd25519Keypair() (pub ed25519.PublicKey, priv ed25519.PrivateKey, err error) {
 	return ed25519.GenerateKey(rand.Reader)
 }
@@ -145,11 +206,24 @@ func Sign(priv ed25519.PrivateKey, data []byte) []byte {
 }
 
 func Verify(pub ed25519.PublicKey, data, sig []byte) bool {
+	if len(pub) != ed25519.PublicKeySize {
+		return false
+	}
 	return ed25519.Verify(pub, data, sig)
 }
 
-// ---------- Встроенная реализация Shamir (без внешних зависимостей) ----------
-const prime = 257
+func randomBytes(n int) ([]byte, error) {
+	b := make([]byte, n)
+	if _, err := rand.Read(b); err != nil {
+		return nil, err
+	}
+	return b, nil
+}
+
+// ---------- Shamir (GF(251)) ----------
+// Простое поле GF(251): 251 — простое число, помещающееся в byte (0..250).
+// GF(257) не годится: значение 256 переполняется в byte и портит данные.
+const prime = 251
 
 func randInt(max int) int {
 	if max <= 0 {
@@ -196,8 +270,12 @@ func splitData(data []byte, n, k byte) ([][]byte, error) {
 	return parts, nil
 }
 
-func combineData(parts [][]byte) ([]byte, error) {
-	if len(parts) < 2 {
+// combineDataWithX — интерполяция Лагранжа по точкам (xs[i], parts[i][idx]).
+// Критично: x-координаты частей должны соответствовать тем, под которыми
+// они вычислялись при splitData, иначе результат будет неверным.
+func combineDataWithX(parts [][]byte, xs []int) ([]byte, error) {
+	k := len(parts)
+	if k < 2 {
 		return nil, errors.New("need at least 2 parts")
 	}
 	dataLen := len(parts[0])
@@ -206,14 +284,11 @@ func combineData(parts [][]byte) ([]byte, error) {
 			return nil, errors.New("parts length mismatch")
 		}
 	}
-	k := len(parts)
 	result := make([]byte, dataLen)
 
 	for idx := 0; idx < dataLen; idx++ {
-		xs := make([]int, k)
 		ys := make([]int, k)
 		for i := 0; i < k; i++ {
-			xs[i] = i + 1
 			ys[i] = int(parts[i][idx])
 		}
 		secret := 0
@@ -239,6 +314,14 @@ func combineData(parts [][]byte) ([]byte, error) {
 	return result, nil
 }
 
+func combineData(parts [][]byte) ([]byte, error) {
+	xs := make([]int, len(parts))
+	for i := range xs {
+		xs[i] = i + 1
+	}
+	return combineDataWithX(parts, xs)
+}
+
 func modInverse(a, m int) int {
 	if a < 0 {
 		a = a%m + m
@@ -260,80 +343,242 @@ func modInverse(a, m int) int {
 }
 
 // ---------- Экспортируемые обёртки для фрагментации ----------
+
 func SplitData(data []byte, n, k byte) ([][]byte, error) {
 	return splitData(data, n, k)
 }
 
+// CombineData восстанавливает данные из всех частей, вычисленных для x = 1..n.
 func CombineData(parts [][]byte) ([]byte, error) {
 	return combineData(parts)
 }
 
+// CombineFragments восстанавливает данные из частей с известными
+// позиционными индексами: часть с индексом i вычислена для x = i+1.
+// Достижимо по любым k частям из n (k >= степень многочлена + 1).
+func CombineFragments(parts [][]byte, indices []byte) ([]byte, error) {
+	if len(parts) != len(indices) {
+		return nil, errors.New("parts/indices length mismatch")
+	}
+	xs := make([]int, len(indices))
+	for i, id := range indices {
+		xs[i] = int(id) + 1
+	}
+	return combineDataWithX(parts, xs)
+}
+
 // ---------- Handshake ----------
+
 type Session struct {
 	ID         uint32
-	Keys       [][]byte
+	Keys       [][]byte // сессионный ключ каждого хопа; узел хранит только свой
 	RouteNodes []uint32
+	ClientAddr string   // адрес клиента (заполняется Entry-узлом)
 	Expires    time.Time
 }
 
+// KeyBundle — сессионный ключ узла, упакованный на Shamir-ключом
+// X25519(узел.priv, клиент.pub). Расшифровать может только данный узел
+// и клиент (он знает свою приватную часть).
+type KeyBundle struct {
+	NodeID uint32
+	Blob   []byte
+}
+
 type HandshakeInit struct {
-	SessionID     uint32
-	ClientPub     [32]byte
-	EncryptedKeys [][]byte
-	ExitNodeID    uint32
-	Timestamp     int64
-	Signature     []byte
+	SessionID   uint32
+	TotalHops   byte
+	ExitNodeID  uint32
+	ClientXPub  [32]byte
+	ClientEdPub ed25519.PublicKey
+	Timestamp   int64
+	Signature   []byte // Sign(clientEdPriv, SigData())
+	RouteVector []byte
+	Bundles     []KeyBundle
+}
+
+// SigData — каноничные данные для подписи HandshakeInit.
+func (h *HandshakeInit) SigData() []byte {
+	buf := make([]byte, 0, 4+8+32+len(h.RouteVector))
+	buf = binary.BigEndian.AppendUint32(buf, h.SessionID)
+	buf = binary.BigEndian.AppendUint64(buf, uint64(h.Timestamp))
+	buf = append(buf, h.ClientXPub[:]...)
+	buf = append(buf, h.RouteVector...)
+	return buf
 }
 
 type HandshakeAck struct {
 	SessionID uint32
-	NodeID    uint32
-	Timestamp int64
-	Signature []byte
+	Bundles   []KeyBundle
+	Signature []byte // Sign(exitEdPriv, SigData())
 }
 
-func PerformHandshake(entryAddr string, route []uint32,
-	nodeEdPub map[uint32]ed25519.PublicKey,
-	nodeX25519Pub map[uint32][32]byte,
-	clientEdPriv ed25519.PrivateKey,
-	clientX25519Priv [32]byte) (*Session, error) {
-
-	if len(route) < 3 {
-		return nil, errors.New("need at least 3 nodes")
+// SigData — каноничные данные для подписи HandshakeAck.
+func (h *HandshakeAck) SigData() []byte {
+	buf := make([]byte, 0, 4+64)
+	buf = binary.BigEndian.AppendUint32(buf, h.SessionID)
+	for _, b := range h.Bundles {
+		buf = binary.BigEndian.AppendUint32(buf, b.NodeID)
+		buf = append(buf, b.Blob...)
 	}
-	sid := make([]byte, 4)
-	rand.Read(sid)
-	sessionID := binary.BigEndian.Uint32(sid)
+	return buf
+}
 
-	n := len(route)
-	keys := make([][]byte, n)
-	for i := range keys {
-		key := make([]byte, 32)
-		rand.Read(key)
-		keys[i] = key
+func appendBundle(buf []byte, b KeyBundle) []byte {
+	buf = binary.BigEndian.AppendUint32(buf, b.NodeID)
+	buf = binary.BigEndian.AppendUint16(buf, uint16(len(b.Blob)))
+	return append(buf, b.Blob...)
+}
+
+func (h *HandshakeInit) Marshal() []byte {
+	buf := make([]byte, 0, 128+len(h.RouteVector))
+	buf = binary.BigEndian.AppendUint32(buf, h.SessionID)
+	buf = binary.BigEndian.AppendUint64(buf, uint64(h.Timestamp))
+	buf = append(buf, h.TotalHops)
+	buf = binary.BigEndian.AppendUint32(buf, h.ExitNodeID)
+	buf = append(buf, h.ClientXPub[:]...)
+	buf = binary.BigEndian.AppendUint16(buf, uint16(len(h.ClientEdPub)))
+	buf = append(buf, h.ClientEdPub...)
+	buf = binary.BigEndian.AppendUint16(buf, uint16(len(h.Signature)))
+	buf = append(buf, h.Signature...)
+	buf = append(buf, h.RouteVector...)
+	buf = append(buf, byte(len(h.Bundles)))
+	for _, b := range h.Bundles {
+		buf = appendBundle(buf, b)
 	}
+	return buf
+}
 
-	encKeys := make([][]byte, n)
-	for i, id := range route {
-		pub, ok := nodeX25519Pub[id]
-		if !ok {
-			return nil, errors.New("missing X25519 pub")
+func (h *HandshakeAck) Marshal() []byte {
+	buf := make([]byte, 0, 64)
+	buf = binary.BigEndian.AppendUint32(buf, h.SessionID)
+	buf = binary.BigEndian.AppendUint16(buf, uint16(len(h.Signature)))
+	buf = append(buf, h.Signature...)
+	buf = append(buf, byte(len(h.Bundles)))
+	for _, b := range h.Bundles {
+		buf = appendBundle(buf, b)
+	}
+	return buf
+}
+
+func UnmarshalHandshakeInit(data []byte) (*HandshakeInit, error) {
+	rest := data
+	take := func(n int) ([]byte, error) {
+		if len(rest) < n {
+			return nil, io.ErrShortBuffer
 		}
-		sec := SharedSecret(clientX25519Priv, pub)
-		enc, err := EncryptLayer(sec[:], keys[i])
-		if err != nil {
+		b := rest[:n]
+		rest = rest[n:]
+		return b, nil
+	}
+	h := &HandshakeInit{}
+	b, err := take(4)
+	if err != nil {
+		return nil, err
+	}
+	h.SessionID = binary.BigEndian.Uint32(b)
+	if b, err = take(8); err != nil {
+		return nil, err
+	}
+	h.Timestamp = int64(binary.BigEndian.Uint64(b))
+	if b, err = take(1); err != nil {
+		return nil, err
+	}
+	h.TotalHops = b[0]
+	if b, err = take(4); err != nil {
+		return nil, err
+	}
+	h.ExitNodeID = binary.BigEndian.Uint32(b)
+	if b, err = take(32); err != nil {
+		return nil, err
+	}
+	copy(h.ClientXPub[:], b)
+	if b, err = take(2); err != nil {
+		return nil, err
+	}
+	edLen := int(binary.BigEndian.Uint16(b))
+	if b, err = take(edLen); err != nil {
+		return nil, err
+	}
+	h.ClientEdPub = ed25519.PublicKey(b)
+	if b, err = take(2); err != nil {
+		return nil, err
+	}
+	sigLen := int(binary.BigEndian.Uint16(b))
+	if b, err = take(sigLen); err != nil {
+		return nil, err
+	}
+	h.Signature = b
+	if b, err = take(int(h.TotalHops) * 4); err != nil {
+		return nil, err
+	}
+	h.RouteVector = b
+	if b, err = take(1); err != nil {
+		return nil, err
+	}
+	n := int(b[0])
+	for i := 0; i < n; i++ {
+		var kb KeyBundle
+		if b, err = take(4); err != nil {
 			return nil, err
 		}
-		encKeys[i] = enc
+		kb.NodeID = binary.BigEndian.Uint32(b)
+		if b, err = take(2); err != nil {
+			return nil, err
+		}
+		blobLen := int(binary.BigEndian.Uint16(b))
+		if b, err = take(blobLen); err != nil {
+			return nil, err
+		}
+		kb.Blob = b
+		h.Bundles = append(h.Bundles, kb)
 	}
+	return h, nil
+}
 
-	// В реальной реализации здесь отправляется HandshakeInit и проверяются ACK.
-	// Для демонстрации мы пропускаем эту часть и сразу возвращаем сессию.
-
-	return &Session{
-		ID:         sessionID,
-		Keys:       keys,
-		RouteNodes: route,
-		Expires:    time.Now().Add(1 * time.Hour),
-	}, nil
+func UnmarshalHandshakeAck(data []byte) (*HandshakeAck, error) {
+	rest := data
+	take := func(n int) ([]byte, error) {
+		if len(rest) < n {
+			return nil, io.ErrShortBuffer
+		}
+		b := rest[:n]
+		rest = rest[n:]
+		return b, nil
+	}
+	h := &HandshakeAck{}
+	b, err := take(4)
+	if err != nil {
+		return nil, err
+	}
+	h.SessionID = binary.BigEndian.Uint32(b)
+	if b, err = take(2); err != nil {
+		return nil, err
+	}
+	sigLen := int(binary.BigEndian.Uint16(b))
+	if b, err = take(sigLen); err != nil {
+		return nil, err
+	}
+	h.Signature = b
+	if b, err = take(1); err != nil {
+		return nil, err
+	}
+	n := int(b[0])
+	for i := 0; i < n; i++ {
+		var kb KeyBundle
+		if b, err = take(4); err != nil {
+			return nil, err
+		}
+		kb.NodeID = binary.BigEndian.Uint32(b)
+		if b, err = take(2); err != nil {
+			return nil, err
+		}
+		blobLen := int(binary.BigEndian.Uint16(b))
+		if b, err = take(blobLen); err != nil {
+			return nil, err
+		}
+		kb.Blob = b
+		h.Bundles = append(h.Bundles, kb)
+	}
+	return h, nil
 }

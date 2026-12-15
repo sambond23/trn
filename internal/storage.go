@@ -3,6 +3,7 @@ package internal
 import (
 	"errors"
 	"sync"
+	"time"
 )
 
 type SessionStore struct {
@@ -28,4 +29,18 @@ func (s *SessionStore) Get(id uint32) (*Session, error) {
 		return nil, errors.New("session not found")
 	}
 	return sess, nil
+}
+
+// Cleanup удаляет просроченные сессии, возвращает число удалённых.
+func (s *SessionStore) Cleanup(now time.Time) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	removed := 0
+	for id, sess := range s.store {
+		if now.After(sess.Expires) {
+			delete(s.store, id)
+			removed++
+		}
+	}
+	return removed
 }

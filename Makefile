@@ -3,15 +3,13 @@
 all: gen-proto build
 
 gen-proto:
-	protoc --proto_path=proto --go_out=. --go-grpc_out=. proto/directory.proto
+	protoc --proto_path=proto/directory --go_out=proto/directory --go_opt=paths=source_relative --go-grpc_out=proto/directory --go-grpc_opt=paths=source_relative directory.proto
 
 build-node:
-	set GOOS=windows GOARCH=amd64
-	go build -o bin/trn-node cmd/node/main.go
+	go build -o bin/trn-node.exe ./cmd/node
 
 build-client:
-	set GOOS=windows GOARCH=amd64
-	go build -o bin/trn-client cmd/client/main.go
+	go build -o bin/trn-client.exe ./cmd/client
 
 build: build-node build-client
 

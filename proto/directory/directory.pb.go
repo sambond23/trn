@@ -7,12 +7,11 @@
 package directory
 
 import (
+	protoreflect "google.golang.org/protobuf/reflect/protoreflect"
+	protoimpl "google.golang.org/protobuf/runtime/protoimpl"
 	reflect "reflect"
 	sync "sync"
 	unsafe "unsafe"
-
-	protoreflect "google.golang.org/protobuf/reflect/protoreflect"
-	protoimpl "google.golang.org/protobuf/runtime/protoimpl"
 )
 
 const (
@@ -25,7 +24,7 @@ const (
 type NodeInfo struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Id            uint32                 `protobuf:"varint,1,opt,name=id,proto3" json:"id,omitempty"`
-	Address       string                 `protobuf:"bytes,2,opt,name=address,proto3" json:"address,omitempty"`
+	Address       string                 `protobuf:"bytes,2,opt,name=address,proto3" json:"address,omitempty"`                      // UDP/TLS адрес для трафика
 	PublicKey     []byte                 `protobuf:"bytes,3,opt,name=public_key,json=publicKey,proto3" json:"public_key,omitempty"` // ed25519
 	X25519Pub     []byte                 `protobuf:"bytes,4,opt,name=x25519_pub,json=x25519Pub,proto3" json:"x25519_pub,omitempty"` // X25519
 	NodeType      string                 `protobuf:"bytes,5,opt,name=node_type,json=nodeType,proto3" json:"node_type,omitempty"`
@@ -34,6 +33,7 @@ type NodeInfo struct {
 	City          string                 `protobuf:"bytes,8,opt,name=city,proto3" json:"city,omitempty"`
 	Load          float64                `protobuf:"fixed64,9,opt,name=load,proto3" json:"load,omitempty"`
 	LastSeen      int64                  `protobuf:"varint,10,opt,name=last_seen,json=lastSeen,proto3" json:"last_seen,omitempty"`
+	GrpcAddress   string                 `protobuf:"bytes,11,opt,name=grpc_address,json=grpcAddress,proto3" json:"grpc_address,omitempty"` // gRPC адрес узла (gossip, регистрация)
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -138,6 +138,13 @@ func (x *NodeInfo) GetLastSeen() int64 {
 	return 0
 }
 
+func (x *NodeInfo) GetGrpcAddress() string {
+	if x != nil {
+		return x.GrpcAddress
+	}
+	return ""
+}
+
 type RegisterRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	NodeId        uint32                 `protobuf:"varint,1,opt,name=node_id,json=nodeId,proto3" json:"node_id,omitempty"`
@@ -146,6 +153,8 @@ type RegisterRequest struct {
 	X25519Pub     []byte                 `protobuf:"bytes,4,opt,name=x25519_pub,json=x25519Pub,proto3" json:"x25519_pub,omitempty"`
 	Country       string                 `protobuf:"bytes,5,opt,name=country,proto3" json:"country,omitempty"`
 	City          string                 `protobuf:"bytes,6,opt,name=city,proto3" json:"city,omitempty"`
+	GrpcAddress   string                 `protobuf:"bytes,7,opt,name=grpc_address,json=grpcAddress,proto3" json:"grpc_address,omitempty"`
+	NodeType      string                 `protobuf:"bytes,8,opt,name=node_type,json=nodeType,proto3" json:"node_type,omitempty"` // текущая роль узла (entry/mid/exit)
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -218,6 +227,20 @@ func (x *RegisterRequest) GetCountry() string {
 func (x *RegisterRequest) GetCity() string {
 	if x != nil {
 		return x.City
+	}
+	return ""
+}
+
+func (x *RegisterRequest) GetGrpcAddress() string {
+	if x != nil {
+		return x.GrpcAddress
+	}
+	return ""
+}
+
+func (x *RegisterRequest) GetNodeType() string {
+	if x != nil {
+		return x.NodeType
 	}
 	return ""
 }
@@ -558,7 +581,7 @@ var File_directory_proto protoreflect.FileDescriptor
 
 const file_directory_proto_rawDesc = "" +
 	"\n" +
-	"\x0fdirectory.proto\x12\tdirectory\"\x86\x02\n" +
+	"\x0fdirectory.proto\x12\tdirectory\"\xa9\x02\n" +
 	"\bNodeInfo\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\rR\x02id\x12\x18\n" +
 	"\aaddress\x18\x02 \x01(\tR\aaddress\x12\x1d\n" +
@@ -572,7 +595,8 @@ const file_directory_proto_rawDesc = "" +
 	"\x04city\x18\b \x01(\tR\x04city\x12\x12\n" +
 	"\x04load\x18\t \x01(\x01R\x04load\x12\x1b\n" +
 	"\tlast_seen\x18\n" +
-	" \x01(\x03R\blastSeen\"\xb0\x01\n" +
+	" \x01(\x03R\blastSeen\x12!\n" +
+	"\fgrpc_address\x18\v \x01(\tR\vgrpcAddress\"\xf0\x01\n" +
 	"\x0fRegisterRequest\x12\x17\n" +
 	"\anode_id\x18\x01 \x01(\rR\x06nodeId\x12\x18\n" +
 	"\aaddress\x18\x02 \x01(\tR\aaddress\x12\x1d\n" +
@@ -581,7 +605,9 @@ const file_directory_proto_rawDesc = "" +
 	"\n" +
 	"x25519_pub\x18\x04 \x01(\fR\tx25519Pub\x12\x18\n" +
 	"\acountry\x18\x05 \x01(\tR\acountry\x12\x12\n" +
-	"\x04city\x18\x06 \x01(\tR\x04city\"F\n" +
+	"\x04city\x18\x06 \x01(\tR\x04city\x12!\n" +
+	"\fgrpc_address\x18\a \x01(\tR\vgrpcAddress\x12\x1b\n" +
+	"\tnode_type\x18\b \x01(\tR\bnodeType\"F\n" +
 	"\x10RegisterResponse\x12\x18\n" +
 	"\asuccess\x18\x01 \x01(\bR\asuccess\x12\x18\n" +
 	"\amessage\x18\x02 \x01(\tR\amessage\"?\n" +

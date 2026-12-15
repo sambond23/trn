@@ -3,9 +3,8 @@ package internal
 import (
 	"bufio"
 	"context"
-	"crypto/ed25519"
-	"crypto/tls"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"log"
 	"math/rand"
@@ -15,6 +14,15 @@ import (
 	"trn/proto/directory"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
+)
+
+const (
+	// maxPlainPayload — максимальный размер открытого сообщения без фрагментации
+	// (с учётом заголовков и трёх слоёв шифрования пакет гарантированно влазит в один UDP-датаграмм).
+	maxPlainPayload = 1400
+	// handshakeTimeout — сколько ждать HandshakeAck от exit-узла.
+	handshakeTimeout = 10 * time.Second
 )
 
 type TRNClient struct {
@@ -22,139 +30,356 @@ type TRNClient struct {
 	bootNodes    []string
 	selectedExit uint32
 	session      *Session
-	transport    string
-	certFile     string
-	keyFile      string
+	udpConn      *net.UDPConn // постоянный сокет: отправка и приём ответов
+	pktCh        chan *Packet
+	msgSeq       int // номер сообщения в сессии (для групп фрагментов)
 }
 
-func NewTRNClient(boot []string, transport, certFile, keyFile string) *TRNClient {
-	return &TRNClient{
-		bootNodes: boot,
+func NewTRNClient(cfg *Config) *TRNClient {
+	c := &TRNClient{
 		registry:  NewRegistry(),
-		transport: transport,
-		certFile:  certFile,
-		keyFile:   keyFile,
+		bootNodes: cfg.BootNodes,
+		pktCh:     make(chan *Packet, 64),
 	}
+	if cfg.Transport == "tls" {
+		log.Printf("[Client] warning: TLS transport supported only between nodes; client uses UDP")
+	}
+	return c
 }
 
+// Connect открывает локальный UDP-сокет (на него приходят ACK и ответы)
+// и загружает реестр сети через gRPC от bootstrap-узлов.
 func (c *TRNClient) Connect() error {
+	conn, err := net.ListenUDP("udp", &net.UDPAddr{Port: 0})
+	if err != nil {
+		return err
+	}
+	c.udpConn = conn
+	go c.recvLoop()
+
 	if len(c.bootNodes) == 0 {
-		return fmt.Errorf("no boot nodes")
+		return errors.New("no boot nodes configured (boot_nodes)")
 	}
-	addr := c.bootNodes[rand.Intn(len(c.bootNodes))]
-	conn, err := grpc.Dial(addr, grpc.WithInsecure(), grpc.WithBlock(), grpc.WithTimeout(5*time.Second))
-	if err != nil {
-		return err
+	var lastErr error
+	loaded := false
+	for _, addr := range c.bootNodes {
+		gconn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		resp, err := directory.NewDirectoryClient(gconn).SyncRegistry(ctx, &directory.SyncRequest{NodeId: 0})
+		cancel()
+		if err != nil {
+			gconn.Close()
+			lastErr = err
+			log.Printf("[Client] sync from %s failed: %v", addr, err)
+			continue
+		}
+		for _, pb := range resp.Nodes {
+			c.registry.AddOrUpdate(FromProto(pb))
+		}
+		gconn.Close()
+		log.Printf("[Client] loaded %d nodes from %s", len(resp.Nodes), addr)
+		if len(resp.Nodes) > 0 {
+			loaded = true
+			break
+		}
 	}
-	defer conn.Close()
-	client := directory.NewDirectoryClient(conn)
-	resp, err := client.SyncRegistry(context.Background(), &directory.SyncRequest{NodeId: 0})
-	if err != nil {
-		return err
+	if !loaded {
+		return fmt.Errorf("no nodes discovered, last error: %v", lastErr)
 	}
-	for _, pb := range resp.Nodes {
-		c.registry.AddOrUpdate(FromProto(pb))
-	}
-	log.Printf("Client: loaded %d nodes", len(resp.Nodes))
 	return nil
+}
+
+// recvLoop читает входящие пакеты: handshake-ACK уходят в pktCh,
+// ответы целевых серверов расшифровываются и печатаются.
+func (c *TRNClient) recvLoop() {
+	buf := make([]byte, 65536)
+	for {
+		n, _, err := c.udpConn.ReadFromUDP(buf)
+		if err != nil {
+			return
+		}
+		data := make([]byte, n)
+		copy(data, buf[:n])
+		pkt, err := UnmarshalPacket(data)
+		if err != nil {
+			log.Printf("[Client] bad packet: %v", err)
+			continue
+		}
+		switch {
+		case pkt.Flags&FlagHandshake != 0:
+			select {
+			case c.pktCh <- pkt:
+			default:
+				log.Printf("[Client] packet channel full, dropping packet")
+			}
+		case pkt.Flags&FlagReturn != 0:
+			c.handleReturn(pkt)
+		default:
+			log.Printf("[Client] unexpected packet, flags=%d", pkt.Flags)
+		}
+	}
 }
 
 func (c *TRNClient) SelectExit(country string) (uint32, error) {
 	nodes := c.registry.GetNodes("exit", country)
 	if len(nodes) == 0 {
-		return 0, fmt.Errorf("no exit in %s", country)
+		return 0, fmt.Errorf("no exit nodes%s", formatCountry(country))
 	}
 	node := nodes[rand.Intn(len(nodes))]
 	c.selectedExit = node.ID
-	log.Printf("Selected exit %d in %s", node.ID, country)
+	log.Printf("Selected exit %d in %s", node.ID, node.Country)
 	return node.ID, nil
 }
 
+func formatCountry(country string) string {
+	if country == "" {
+		return ""
+	}
+	return " in " + country
+}
+
+// BuildRoute строит маршрут entry -> mid -> exit из разных узлов.
 func (c *TRNClient) BuildRoute() ([]uint32, error) {
 	entries := c.registry.GetNodes("entry", "")
 	mids := c.registry.GetNodes("mid", "")
 	if len(entries) == 0 || len(mids) == 0 {
-		return nil, fmt.Errorf("not enough nodes")
+		return nil, fmt.Errorf("not enough nodes: entries=%d mids=%d (need at least 1 entry and 1 mid)", len(entries), len(mids))
 	}
 	exit, ok := c.registry.GetNode(c.selectedExit)
 	if !ok {
-		return nil, fmt.Errorf("exit not found")
+		return nil, errors.New("exit not found")
 	}
-	route := []uint32{
-		entries[rand.Intn(len(entries))].ID,
-		mids[rand.Intn(len(mids))].ID,
-		exit.ID,
+	var entryNodes, midNodes []*NodeInfo
+	for _, e := range entries {
+		if e.ID != exit.ID {
+			entryNodes = append(entryNodes, e)
+		}
 	}
+	for _, m := range mids {
+		if m.ID != exit.ID {
+			midNodes = append(midNodes, m)
+		}
+	}
+	if len(entryNodes) == 0 || len(midNodes) == 0 {
+		return nil, errors.New("not enough distinct nodes for a route")
+	}
+	entry := entryNodes[rand.Intn(len(entryNodes))]
+	mid := midNodes[rand.Intn(len(midNodes))]
+	for mid.ID == entry.ID && len(midNodes) > 1 {
+		mid = midNodes[rand.Intn(len(midNodes))]
+	}
+	if mid.ID == entry.ID {
+		return nil, errors.New("entry and mid coincide, not enough distinct nodes")
+	}
+	route := []uint32{entry.ID, mid.ID, exit.ID}
+	log.Printf("Built route: entry=%d mid=%d exit=%d", route[0], route[1], route[2])
 	return route, nil
 }
 
-func (c *TRNClient) SendData(data []byte) error {
-	if c.session == nil {
-		route, err := c.BuildRoute()
-		if err != nil {
-			return err
-		}
-		// сбор ключей
-		nodeX25519Pub := make(map[uint32][32]byte)
-		nodeEdPub := make(map[uint32]ed25519.PublicKey)
-		for _, id := range route {
-			node, ok := c.registry.GetNode(id)
-			if !ok {
-				return fmt.Errorf("node %d not found", id)
-			}
-			nodeEdPub[id] = node.PublicKey
-			nodeX25519Pub[id] = node.X25519Pub
-		}
-		xPriv, _, _ := GenerateX25519Keypair()
-		_, edPriv, _ := GenerateEd25519Keypair()
-		entry, _ := c.registry.GetNode(route[0])
-		sess, err := PerformHandshake(entry.Address, route, nodeEdPub, nodeX25519Pub, edPriv, xPriv)
-		if err != nil {
-			return err
-		}
-		c.session = sess
+// handshake отправляет HandshakeInit на entry-узел и ждёт HandshakeAck.
+// Сессионные ключи генерируют сами узлы и присылают их в бандлах,
+// упакованных на X25519(узел.priv, клиент.pub) — клиент знает свою
+// приватную часть и распаковывает каждый бандл.
+func (c *TRNClient) handshake(entry *NodeInfo, route []uint32) (*Session, error) {
+	if len(route) < 3 {
+		return nil, errors.New("need at least 3 nodes in route")
 	}
-
-	// шифрование
-	encrypted := data
-	for i := len(c.session.RouteNodes) - 1; i >= 0; i-- {
-		var err error
-		encrypted, err = EncryptLayer(c.session.Keys[i], encrypted)
-		if err != nil {
-			return err
-		}
+	xPriv, xPub, err := GenerateX25519Keypair()
+	if err != nil {
+		return nil, err
 	}
-
-	// фрагментация при необходимости
-	if len(encrypted) > 1400 {
-		frags, err := SplitData(encrypted, 3, 2)
-		if err != nil {
-			return err
-		}
-		for i, frag := range frags {
-			pkt := c.makePacket(byte(i), byte(len(frags)), frag)
-			if err := c.sendPacket(pkt); err != nil {
-				log.Printf("send fragment error: %v", err)
-			}
-		}
-	} else {
-		pkt := c.makePacket(0, 1, encrypted)
-		return c.sendPacket(pkt)
+	edPub, edPriv, err := GenerateEd25519Keypair()
+	if err != nil {
+		return nil, err
 	}
-	return nil
-}
+	sidBytes, err := randomBytes(4)
+	if err != nil {
+		return nil, err
+	}
+	sessionID := uint32(sidBytes[0])<<24 | uint32(sidBytes[1])<<16 | uint32(sidBytes[2])<<8 | uint32(sidBytes[3])
 
-func (c *TRNClient) makePacket(fragID, total byte, payload []byte) *Packet {
-	route := c.session.RouteNodes
 	routeBytes := make([]byte, len(route)*4)
 	for i, id := range route {
 		binary.BigEndian.PutUint32(routeBytes[i*4:], id)
 	}
-	return &Packet{
+
+	init := &HandshakeInit{
+		SessionID:   sessionID,
+		TotalHops:   byte(len(route)),
+		ExitNodeID:  c.selectedExit,
+		ClientXPub:  xPub,
+		ClientEdPub: edPub,
+		Timestamp:   time.Now().UnixNano(),
+		RouteVector: routeBytes,
+	}
+	init.Signature = Sign(edPriv, init.SigData())
+
+	pkt := &Packet{
 		Version:        Version,
 		HopIndex:       0,
 		TotalHops:      byte(len(route)),
-		Flags:          FlagFragment,
+		Flags:          FlagHandshake,
+		SessionID:      sessionID,
+		RouteVector:    routeBytes,
+		PayloadLen:     uint16(len(init.Marshal())),
+		Payload:        init.Marshal(),
+	}
+	entryAddr, err := net.ResolveUDPAddr("udp", entry.Address)
+	if err != nil {
+		return nil, err
+	}
+	log.Printf("[Client] sending handshake to entry %s, sid=%d", entry.Address, sessionID)
+	if _, err := c.udpConn.WriteToUDP(pkt.Marshal(), entryAddr); err != nil {
+		return nil, err
+	}
+
+	deadline := time.After(handshakeTimeout)
+	for {
+		select {
+		case pkt := <-c.pktCh:
+			if pkt.SessionID != sessionID || pkt.Flags&FlagHandshake == 0 {
+				continue
+			}
+			ack, err := UnmarshalHandshakeAck(pkt.Payload)
+			if err != nil {
+				return nil, fmt.Errorf("bad handshake ack: %v", err)
+			}
+			return c.unwrapBundles(ack, xPriv, route)
+		case <-deadline:
+			return nil, errors.New("handshake timeout: no ack from exit node")
+		}
+	}
+}
+
+// unwrapBundles проверяет подпись exit-узла и распаковывает сессионные ключи.
+func (c *TRNClient) unwrapBundles(ack *HandshakeAck, xPriv [32]byte, route []uint32) (*Session, error) {
+	exit, ok := c.registry.GetNode(route[len(route)-1])
+	if !ok {
+		return nil, errors.New("exit node not in registry")
+	}
+	if len(exit.PublicKey) == 0 {
+		return nil, errors.New("exit node has no public key in registry")
+	}
+	if !Verify(exit.PublicKey, ack.SigData(), ack.Signature) {
+		return nil, errors.New("bad exit signature on handshake ack")
+	}
+	keys := make([][]byte, len(route))
+	for _, b := range ack.Bundles {
+		pos := RoutePosition(packRoute(route), b.NodeID)
+		if pos < 0 {
+			return nil, fmt.Errorf("bundle from unknown node %d", b.NodeID)
+		}
+		node, ok := c.registry.GetNode(b.NodeID)
+		if !ok {
+			return nil, fmt.Errorf("node %d not in registry", b.NodeID)
+		}
+		sec, err := SharedSecret(xPriv, node.X25519Pub)
+		if err != nil {
+			return nil, err
+		}
+		key, err := DecryptLayer(sec[:], b.Blob)
+		if err != nil {
+			return nil, fmt.Errorf("cannot unwrap key for node %d: %v", b.NodeID, err)
+		}
+		keys[pos] = key
+	}
+	for i, k := range keys {
+		if len(k) == 0 {
+			return nil, fmt.Errorf("no session key for hop %d", i)
+		}
+	}
+	log.Printf("[Client] handshake complete, session %d established", ack.SessionID)
+	return &Session{
+		ID:         ack.SessionID,
+		Keys:       keys,
+		RouteNodes: route,
+		Expires:    time.Now().Add(SessionTTL),
+	}, nil
+}
+
+func packRoute(route []uint32) []byte {
+	buf := make([]byte, len(route)*4)
+	for i, id := range route {
+		binary.BigEndian.PutUint32(buf[i*4:], id)
+	}
+	return buf
+}
+
+// encryptOnion шифрует данные всеми слоями в обратном порядке:
+// внешним оказывается слой exit-узла, entry снимает свой слой первым.
+func (c *TRNClient) encryptOnion(data []byte) ([]byte, error) {
+	enc := data
+	for i := len(c.session.Keys) - 1; i >= 0; i-- {
+		var err error
+		enc, err = EncryptLayer(c.session.Keys[i], enc)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return enc, nil
+}
+
+func (c *TRNClient) SendData(data []byte) error {
+	// Новая сессия: или первый запуск, или израсходованы FragmentID
+	// (1 байт: ~85 трёхфрагментных сообщений на сессию).
+	if c.session == nil || c.msgSeq >= 85 {
+		route, err := c.BuildRoute()
+		if err != nil {
+			return err
+		}
+		entry, ok := c.registry.GetNode(route[0])
+		if !ok {
+			return fmt.Errorf("entry node %d not found", route[0])
+		}
+		sess, err := c.handshake(entry, route)
+		if err != nil {
+			return err
+		}
+		c.session = sess
+		c.msgSeq = 0
+	}
+
+	if len(data) <= maxPlainPayload {
+		enc, err := c.encryptOnion(data)
+		if err != nil {
+			return err
+		}
+		return c.sendPacket(c.makePacket(0, 1, 0, enc))
+	}
+
+	// Фрагментация Шамира: n=FragTotal частей, восстановление по FragThreshold.
+	// Каждая часть шифруется луком отдельно и идёт отдельным пакетом,
+	// поэтому entry/mid расшифровывают свой слой, а exit собирает части.
+	frags, err := SplitData(data, FragTotal, FragThreshold)
+	if err != nil {
+		return err
+	}
+	for i, frag := range frags {
+		enc, err := c.encryptOnion(frag)
+		if err != nil {
+			return err
+		}
+		fragID := byte(c.msgSeq*int(FragTotal) + i)
+		pkt := c.makePacket(fragID, FragTotal, byte(FlagFragment), enc)
+		if err := c.sendPacket(pkt); err != nil {
+			log.Printf("send fragment %d error: %v", i, err)
+		}
+	}
+	c.msgSeq++
+	return nil
+}
+
+func (c *TRNClient) makePacket(fragID, total, flags byte, payload []byte) *Packet {
+	routeBytes := packRoute(c.session.RouteNodes)
+	return &Packet{
+		Version:        Version,
+		HopIndex:       0,
+		TotalHops:      byte(len(c.session.RouteNodes)),
+		Flags:          Flags(flags),
 		SessionID:      c.session.ID,
 		RouteVector:    routeBytes,
 		FragmentID:     fragID,
@@ -165,21 +390,31 @@ func (c *TRNClient) makePacket(fragID, total byte, payload []byte) *Packet {
 }
 
 func (c *TRNClient) sendPacket(pkt *Packet) error {
-	entry, _ := c.registry.GetNode(c.session.RouteNodes[0])
-	addr := entry.Address
-	var conn net.Conn
-	var err error
-	if c.transport == "tls" {
-		conn, err = tls.Dial("tcp", addr, &tls.Config{InsecureSkipVerify: true})
-	} else {
-		conn, err = net.Dial("udp", addr)
+	entry, ok := c.registry.GetNode(c.session.RouteNodes[0])
+	if !ok {
+		return errors.New("entry node not in registry")
 	}
+	entryAddr, err := net.ResolveUDPAddr("udp", entry.Address)
 	if err != nil {
 		return err
 	}
-	defer conn.Close()
-	_, err = conn.Write(pkt.Marshal())
+	_, err = c.udpConn.WriteToUDP(pkt.Marshal(), entryAddr)
 	return err
+}
+
+// handleReturn расшифровывает ответ целевого сервера ключом exit-слоя.
+func (c *TRNClient) handleReturn(pkt *Packet) {
+	if c.session == nil || len(c.session.Keys) == 0 {
+		log.Printf("[Client] response received but no active session")
+		return
+	}
+	key := c.session.Keys[len(c.session.Keys)-1]
+	plain, err := DecryptLayer(key, pkt.Payload)
+	if err != nil {
+		log.Printf("[Client] failed to decrypt response: %v", err)
+		return
+	}
+	fmt.Printf("[TRN] response (%d bytes): %s\n", len(plain), string(plain))
 }
 
 func (c *TRNClient) Run() {
@@ -189,6 +424,9 @@ func (c *TRNClient) Run() {
 		line := scanner.Text()
 		if line == "quit" {
 			break
+		}
+		if line == "" {
+			continue
 		}
 		if err := c.SendData([]byte(line)); err != nil {
 			log.Printf("send error: %v", err)

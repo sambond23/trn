@@ -1,0 +1,12 @@
+node_id: 3
+listen: "127.0.0.1:4435"
+grpc_listen: "127.0.0.1:50053"
+peers:
+  - "127.0.0.1:50051"
+  - "127.0.0.1:50052"
+transport: "udp"
+country: "US"
+city: "NY"
+exit_addr: "google.com:80"
+max_load: 0.8
+initial_role: ""
