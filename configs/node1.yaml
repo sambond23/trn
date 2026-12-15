@@ -1,13 +1,10 @@
-node_id: 2
-listen: "127.0.0.1:4434"
-public_addr: ""
-grpc_listen: "127.0.0.1:50052"
-peers:
-  - "127.0.0.1:50051"
-  - "127.0.0.1:50053"
-transport: "udp"
+# Вариант конфига для второго узла на той же машине:
+# отличаются только порты bind (адреса в seed не дублируются).
+seed_domain: "seed.trn.local"
+
+listen: ":4434"
+grpc_listen: ":50052"
+
 country: "US"
 city: "NY"
 exit_addr: ""
-max_load: 0.8
-initial_role: ""

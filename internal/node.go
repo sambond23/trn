@@ -3,6 +3,7 @@ package internal
 import (
 	"context"
 	"crypto/tls"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"log"
@@ -762,7 +763,10 @@ type UniversalNode struct {
 	grpcAddr     string
 	udpPort      string
 	publicAddr   string // адрес для анонса в реестре (может отличаться от bind)
-	peers        []string // gRPC-адреса из конфигурации
+	grpcPublic   string // gRPC-адрес для анонса в реестре
+	seedDomain   string // домен seed-узлов сети
+	seedPort     int    // gRPC-порт seed-узлов
+	pulledFrom   map[string]bool // адреса, от которых уже загружен реестр
 	addrMap      *AddrMap
 	balancer     *Balancer
 	maxLoad      float64
@@ -778,7 +782,13 @@ type UniversalNode struct {
 
 func NewUniversalNode(cfg *Config) *UniversalNode {
 	if cfg.NodeID == 0 {
-		cfg.NodeID = uint32(time.Now().UnixNano() & 0xFFFFFFFF)
+		// Случайный ID из crypto/rand: время тут непригодно — два узла,
+		// стартовавшие одновременно, получают одинаковый UnixNano.
+		b, err := randomBytes(4)
+		if err != nil {
+			log.Fatalf("[Node] ID generation failed: %v", err)
+		}
+		cfg.NodeID = binary.BigEndian.Uint32(b)
 	}
 	identity, err := GenerateNodeIdentity()
 	if err != nil {
@@ -815,7 +825,10 @@ func NewUniversalNode(cfg *Config) *UniversalNode {
 		grpcAddr:     cfg.GrpcListen,
 		udpPort:      cfg.Listen,
 		publicAddr:   cfg.PublicAddr,
-		peers:        cfg.Peers,
+		grpcPublic:   cfg.grpcPublicAddr,
+		seedDomain:   cfg.SeedDomain,
+		seedPort:     cfg.SeedPort,
+		pulledFrom:   make(map[string]bool),
 		addrMap:      addrMap,
 		maxLoad:      cfg.MaxLoad,
 		transport:    cfg.Transport,
@@ -827,7 +840,7 @@ func NewUniversalNode(cfg *Config) *UniversalNode {
 		pins:         pins,
 		keyRotation:  cfg.keyRotation,
 	}
-	node.discovery = NewDiscovery(node.nodeID, node.publicAddr, node.grpcAddr, node.registry, identity, pins)
+	node.discovery = NewDiscovery(node.nodeID, node.publicAddr, node.grpcPublic, node.registry, identity, pins)
 	directory.RegisterDirectoryServer(grpcSrv, node)
 	return node
 }
@@ -872,7 +885,10 @@ func (n *UniversalNode) Start() error {
 	go n.updateAddrMapLoop()
 	go n.announceLoop()
 	go n.sessionCleanupLoop()
-	go n.bootstrapPeers()
+	go n.seedJoinLoop()
+	go n.announcerLoop()
+	go n.syncLoop()
+	go n.roleGuardLoop()
 	go n.rotationLoop(n.keyRotation)
 	return nil
 }
@@ -899,7 +915,7 @@ func (n *UniversalNode) selfInfoLocked(role NodeRole) *NodeInfo {
 	info := &NodeInfo{
 		ID:        n.nodeID,
 		Address:   n.publicAddr,
-		GrpcAddr:  n.grpcAddr,
+		GrpcAddr:  n.grpcPublic,
 		PublicKey: edPub,
 		X25519Pub: xPub,
 		NodeType:  nodeType,
@@ -914,26 +930,122 @@ func (n *UniversalNode) selfInfoLocked(role NodeRole) *NodeInfo {
 	return info
 }
 
-// bootstrapPeers — начальная синхронизация с узлами из конфигурации.
-func (n *UniversalNode) bootstrapPeers() {
-	for len(n.peers) > 0 {
-		for _, addr := range n.peers {
-			if addr == n.grpcAddr {
-				continue
-			}
-			if err := n.pushRegister(addr); err != nil {
-				log.Printf("[Node %d] bootstrap register to %s failed: %v", n.nodeID, addr, err)
-			}
-			if err := n.pullRegistry(addr); err != nil {
-				log.Printf("[Node %d] bootstrap sync from %s failed: %v", n.nodeID, addr, err)
-			}
-		}
-		time.Sleep(10 * time.Second)
+// seedJoinLoop — вступление в сеть через DNS seed: узел с нулевым
+// конфигом резолвит seed-домен, забирает реестр и анонсирует себя.
+// Далее сеть живёт на gossip/announce и seed не требуется; цикл
+// переподключается, если узел остался единственный (все пиров пропали).
+func (n *UniversalNode) seedJoinLoop() {
+	if n.seedDomain == "" {
+		log.Printf("[Node %d] seed_domain not set: joining via LAN multicast only", n.nodeID)
+		return
+	}
+	ticker := time.NewTicker(10 * time.Second)
+	defer ticker.Stop()
+	lastResolve := time.Time{}
+	for {
+		n.seedJoinOnce(&lastResolve)
+		<-ticker.C
 	}
 }
 
-// announceLoop периодически анонсирует себя всем известным узлам,
-// чтобы ключи и роль расходились по реестрам.
+func (n *UniversalNode) seedJoinOnce(lastResolve *time.Time) {
+	// Уже в сети и кеш адресов свежий — seed не нужен
+	if n.hasOtherActiveNodes() && time.Since(*lastResolve) < 5*time.Minute {
+		return
+	}
+	addrs, err := ResolveSeedAddrs(n.seedDomain, n.seedPort)
+	if err != nil {
+		log.Printf("[Node %d] seed resolve %q failed: %v", n.nodeID, n.seedDomain, err)
+		return
+	}
+	*lastResolve = time.Now()
+	for _, addr := range addrs {
+		if addr == n.grpcAddr || addr == n.grpcPublic || n.isSelfAddr(addr) {
+			continue // это мы сами
+		}
+		if err := n.pullRegistry(addr); err != nil {
+			log.Printf("[Node %d] seed pull from %s failed: %v", n.nodeID, addr, err)
+			continue
+		}
+		if err := n.pushRegister(addr); err != nil {
+			log.Printf("[Node %d] seed register to %s failed: %v", n.nodeID, addr, err)
+		}
+		log.Printf("[Node %d] joined network via seed %s", n.nodeID, addr)
+	}
+}
+
+func (n *UniversalNode) hasOtherActiveNodes() bool {
+	for _, node := range n.registry.GetAllNodes() {
+		if node.ID != n.nodeID {
+			return true
+		}
+	}
+	return false
+}
+
+// isSelfAddr — адрес указывает на сам узел (тот же gRPC-порт на
+// loopback/wildcard-хосте или на собственном публичном хосте).
+func (n *UniversalNode) isSelfAddr(addr string) bool {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return false
+	}
+	_, myPort, err := net.SplitHostPort(n.grpcAddr)
+	if err != nil || port != myPort {
+		return false
+	}
+	if isWildcardHost(host) || host == "127.0.0.1" || host == "::1" {
+		return true
+	}
+	return host == hostPart(n.publicAddr)
+}
+
+// announcerLoop — отслеживание роли аннонсера ("первый узел" — точка
+// входа сети). Роль вычисляется детерминированно из реестра; при падении
+// аннонсера её принимает следующий минимальный ID (failover <= 30с).
+func (n *UniversalNode) announcerLoop() {
+	ticker := time.NewTicker(5 * time.Second)
+	defer ticker.Stop()
+	was := false
+	for range ticker.C {
+		id, ok := n.registry.AnnouncerID()
+		is := ok && id == n.nodeID
+		if is == was {
+			continue
+		}
+		was = is
+		if is {
+			log.Printf("[Node %d] I am the announcer: network entry point is %s", n.nodeID, n.publicAddr)
+		} else if ok {
+			log.Printf("[Node %d] no longer announcer (now node %d)", n.nodeID, id)
+		}
+	}
+}
+
+// syncLoop — триггерная синхронизация: при появлении в реестре узла,
+// от которого мы ещё не загружали реестр, сразу забираем его (ускоряет
+// сходимость вместо ожидания следующего цикла gossip).
+func (n *UniversalNode) syncLoop() {
+	ticker := time.NewTicker(10 * time.Second)
+	defer ticker.Stop()
+	for range ticker.C {
+		if len(n.pulledFrom) > 1024 {
+			n.pulledFrom = make(map[string]bool)
+		}
+		for _, node := range n.registry.GetAllNodes() {
+			if node.ID == n.nodeID || node.GrpcAddr == "" || n.pulledFrom[node.GrpcAddr] {
+				continue
+			}
+			n.pulledFrom[node.GrpcAddr] = true
+			if err := n.pullRegistry(node.GrpcAddr); err != nil {
+				log.Printf("[Node %d] sync from new peer %s failed: %v", n.nodeID, node.GrpcAddr, err)
+			}
+		}
+	}
+}
+
+// announceLoop периодически анонсирует себя всем узлам из реестра,
+// чтобы ключи и роль расходились по реестрам (конфигурация не нужна).
 func (n *UniversalNode) announceLoop() {
 	ticker := time.NewTicker(10 * time.Second)
 	defer ticker.Stop()
@@ -945,9 +1057,6 @@ func (n *UniversalNode) announceLoop() {
 
 func (n *UniversalNode) announceOnce() {
 	addrs := make(map[string]struct{})
-	for _, addr := range n.peers {
-		addrs[addr] = struct{}{}
-	}
 	for _, node := range n.registry.GetAllNodes() {
 		if node.ID != n.nodeID && node.GrpcAddr != "" {
 			addrs[node.GrpcAddr] = struct{}{}
@@ -1066,7 +1175,37 @@ func (n *UniversalNode) assignRole() {
 		role = RoleExit
 	}
 	log.Printf("[Node %d] assigned role %s (position %d of %d)", n.nodeID, role, myPos, len(sorted))
+	if n.currentRole == role {
+		// Роль не меняется — только обновляем реестр (без рестарта модуля)
+		n.registry.AddOrUpdate(n.selfInfoLocked(role))
+		return
+	}
 	n.ActivateRole(role)
+}
+
+// roleGuardLoop — страховка от «дыр» в ролях: если в сети >= 3 активных
+// узлов, но какая-то роль (entry/mid/exit) не занята (например, носитель
+// роли упал), все узлы детерминированно перераспределяют роли по ID.
+// Все узлы вычисляют одну и ту же карту — согласование без консенсуса.
+// При < 3 узлах перестроение невозможно в принципе (нужны все три роли)
+// и не выполняется, чтобы не дёргать узлы.
+func (n *UniversalNode) roleGuardLoop() {
+	ticker := time.NewTicker(30 * time.Second)
+	defer ticker.Stop()
+	for range ticker.C {
+		nodes := n.registry.GetAllNodes()
+		if len(nodes) < 3 {
+			continue
+		}
+		entries := n.registry.GetNodes(string(RoleEntry), "")
+		mids := n.registry.GetNodes(string(RoleMid), "")
+		exits := n.registry.GetNodes(string(RoleExit), "")
+		if len(entries) > 0 && len(mids) > 0 && len(exits) > 0 {
+			continue
+		}
+		log.Printf("[Node %d] role gap detected (entry=%d mid=%d exit=%d), rebalancing roles", n.nodeID, len(entries), len(mids), len(exits))
+		n.assignRole()
+	}
 }
 
 func (n *UniversalNode) heartbeatLoop() {

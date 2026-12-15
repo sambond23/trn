@@ -3,11 +3,14 @@ package main
 import (
 	"flag"
 	"log"
+	"time"
 	"trn/internal"
 )
 
 func main() {
 	configPath := flag.String("config", "configs/client.yaml", "config file")
+	message := flag.String("message", "", "одноразовая отправка: message и выход (неинтерактивный режим)")
+	wait := flag.Duration("wait", 10*time.Second, "время ожидания ответа в режиме --message")
 	flag.Parse()
 	cfg, err := internal.LoadConfig(*configPath)
 	if err != nil {
@@ -20,6 +23,14 @@ func main() {
 	// ExitCountry может быть пустым — тогда узел выхода выбирается случайно.
 	if _, err := cli.SelectExit(cfg.ExitCountry); err != nil {
 		log.Fatalf("exit select: %v", err)
+	}
+	if *message != "" {
+		// Неинтерактивный режим: отправить одно сообщение и дождаться ответа.
+		if err := cli.SendData([]byte(*message)); err != nil {
+			log.Fatalf("send: %v", err)
+		}
+		time.Sleep(*wait)
+		return
 	}
 	cli.Run()
 }

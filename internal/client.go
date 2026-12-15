@@ -65,6 +65,9 @@ func (c *TRNClient) Connect() error {
 	if err := c.refreshRegistry(); err != nil {
 		return err
 	}
+	if a, ok := c.registry.AnnouncerNode(); ok {
+		log.Printf("[Client] network entry point (announcer): node %d at %s", a.ID, a.Address)
+	}
 	return nil
 }
 
@@ -125,6 +128,7 @@ func (c *TRNClient) recvLoop() {
 	for {
 		n, _, err := c.udpConn.ReadFromUDP(buf)
 		if err != nil {
+			log.Printf("[Client] recvLoop stopped: %v", err)
 			return
 		}
 		data := make([]byte, n)
@@ -472,4 +476,5 @@ func (c *TRNClient) Run() {
 			log.Printf("send error: %v", err)
 		}
 	}
+	log.Printf("[Client] stdin closed (%v), exiting", scanner.Err())
 }

@@ -17,33 +17,33 @@ const (
 )
 
 type Discovery struct {
-	nodeID     uint32
-	udpAddr    string // адрес для трафика узла
-	grpcAddr   string // gRPC адрес узла
-	identity   *NodeIdentity
-	registry   *Registry
-	pins       *PinStore
-	stopCh     chan struct{}
-	localPorts []string // порты для проверки localhost
+	nodeID   uint32
+	udpAddr  string // адрес для трафика узла
+	grpcAddr string // gRPC адрес узла (публичный, для анонса)
+	identity *NodeIdentity
+	registry *Registry
+	pins     *PinStore
+	stopCh   chan struct{}
 }
 
 func NewDiscovery(nodeID uint32, udpAddr, grpcAddr string, reg *Registry, identity *NodeIdentity, pins *PinStore) *Discovery {
 	return &Discovery{
-		nodeID:     nodeID,
-		udpAddr:    udpAddr,
-		grpcAddr:   grpcAddr,
-		identity:   identity,
-		registry:   reg,
-		pins:       pins,
-		stopCh:     make(chan struct{}),
-		localPorts: []string{":50051", ":50052", ":50053", ":50054", ":50055"},
+		nodeID:   nodeID,
+		udpAddr:  udpAddr,
+		grpcAddr: grpcAddr,
+		identity: identity,
+		registry: reg,
+		pins:     pins,
+		stopCh:   make(chan struct{}),
 	}
 }
 
+// Start запускает LAN-обнаружение через multicast. Первичное вступление
+// в WAN-сеть выполняет seedJoinLoop (DNS seed); multicast — только
+// ускоритель для одного локального сегмента.
 func (d *Discovery) Start() {
 	go d.listenMulticast()
 	go d.announceMulticast()
-	go d.checkLocalhost() // периодическая проверка localhost
 }
 
 func (d *Discovery) Stop() {
@@ -141,41 +141,6 @@ func parseAnnounce(msg []byte) (nodeID uint32, udpAddr, grpcAddr string, ok bool
 	}
 	grpcAddr = string(msg[off : off+grpcLen])
 	return nodeID, udpAddr, grpcAddr, true
-}
-
-// ---------- Localhost detection ----------
-func (d *Discovery) checkLocalhost() {
-	ticker := time.NewTicker(5 * time.Second)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ticker.C:
-			d.scanLocalhost()
-		case <-d.stopCh:
-			return
-		}
-	}
-}
-
-// scanLocalhost ищет соседние узлы на localhost-портах.
-// Вместо угадывания ID по порту узел обменивается с соседом полной
-// информацией по gRPC: забирает его реестр (pull) и анонсирует себя (push),
-// поэтому сосед узнаёт наш ID, ключи и адреса.
-func (d *Discovery) scanLocalhost() {
-	for _, port := range d.localPorts {
-		addr := "127.0.0.1" + port
-		if addr == d.grpcAddr {
-			continue // это мы сами
-		}
-		conn, err := net.DialTimeout("tcp", addr, 1*time.Second)
-		if err != nil {
-			continue
-		}
-		conn.Close()
-		log.Printf("[Discovery] found gRPC endpoint at %s, syncing", addr)
-		d.pullRegistry(addr)
-		d.pushRegister(addr)
-	}
 }
 
 func (d *Discovery) grpcCall(addr string, fn func(ctx context.Context, client directory.DirectoryClient) error) error {

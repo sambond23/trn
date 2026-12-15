@@ -224,6 +224,44 @@ func (r *Registry) GetAllNodes() []*NodeInfo {
 	return res
 }
 
+// nodeFreshnessWindow — за сколько время не обновлялось запись,
+// чтобы узел считался живым (участник elections и выборки).
+const nodeFreshnessWindow = 30 * time.Second
+
+// AnnouncerID детерминированно выбирает аннонсера сети из реплицированного
+// состояния реестра: минимальный ID среди активных узлов. Каждый узел
+// вычисляет аннонсера сам — консенсус-протокол не нужен. Если аннонер
+// падает, его запись устаревает за nodeFreshnessWindow и роль переходит
+// следующему минимальному ID.
+//
+// Ограничение: при сетевом разделении возможны временные "двоеаннонсеры"
+// (у каждой части сети свой минимальный ID). Для внутренней роли точки
+// входа это приемлемо; при разёде части сходятся после восстановления.
+func (r *Registry) AnnouncerID() (uint32, bool) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	var best uint32
+	found := false
+	for _, n := range r.nodes {
+		if !n.Active || time.Since(n.LastSeen) > nodeFreshnessWindow {
+			continue
+		}
+		if !found || n.ID < best {
+			best, found = n.ID, true
+		}
+	}
+	return best, found
+}
+
+// AnnouncerNode — полная запись текущего аннонсера.
+func (r *Registry) AnnouncerNode() (*NodeInfo, bool) {
+	id, ok := r.AnnouncerID()
+	if !ok {
+		return nil, false
+	}
+	return r.GetNode(id)
+}
+
 func (n *NodeInfo) ToProto() *directory.NodeInfo {
 	return &directory.NodeInfo{
 		Id:             n.ID,
