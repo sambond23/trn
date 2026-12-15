@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"io"
+	"math"
 	"time"
 
 	"golang.org/x/crypto/chacha20poly1305"
@@ -218,6 +219,31 @@ func randomBytes(n int) ([]byte, error) {
 		return nil, err
 	}
 	return b, nil
+}
+
+// RegisterSigData — каноничные данные регистрации узла. Узел подписывает
+// их своим ed25519-ключом, получатели проверяют владение ключом
+// (proof-of-ownership) при каждой принятой записи реестра.
+func RegisterSigData(nodeID uint32, address, grpcAddr string, edPub ed25519.PublicKey, x25519Pub [32]byte, ts int64) []byte {
+	buf := make([]byte, 0, 4+len(address)+1+len(grpcAddr)+1+32+32+8)
+	buf = binary.BigEndian.AppendUint32(buf, nodeID)
+	buf = append(buf, address...)
+	buf = append(buf, 0)
+	buf = append(buf, grpcAddr...)
+	buf = append(buf, 0)
+	buf = append(buf, edPub...)
+	buf = append(buf, x25519Pub[:]...)
+	buf = binary.BigEndian.AppendUint64(buf, uint64(ts))
+	return buf
+}
+
+// HeartbeatSigData — каноничные данные heartbeat-запроса.
+func HeartbeatSigData(nodeID uint32, load float64, ts int64) []byte {
+	buf := make([]byte, 0, 4+8+8)
+	buf = binary.BigEndian.AppendUint32(buf, nodeID)
+	buf = binary.BigEndian.AppendUint64(buf, math.Float64bits(load))
+	buf = binary.BigEndian.AppendUint64(buf, uint64(ts))
+	return buf
 }
 
 // ---------- Shamir (GF(251)) ----------

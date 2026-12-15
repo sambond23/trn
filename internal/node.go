@@ -293,22 +293,62 @@ func isHandshakeInit(pkt *Packet) bool {
 	return pkt.Flags&FlagHandshake != 0 && pkt.Flags&FlagReturn == 0
 }
 
+// ---------- Rate limiter ----------
+
+// rateLimiter — скользящее окно по ключу (IP источника).
+type rateLimiter struct {
+	mu     sync.Mutex
+	hits   map[string][]time.Time
+	limit  int
+	window time.Duration
+}
+
+func newRateLimiter(limit int, window time.Duration) *rateLimiter {
+	return &rateLimiter{hits: make(map[string][]time.Time), limit: limit, window: window}
+}
+
+func (rl *rateLimiter) allow(key string, now time.Time) bool {
+	rl.mu.Lock()
+	defer rl.mu.Unlock()
+	if len(rl.hits) > 4096 {
+		rl.hits = make(map[string][]time.Time)
+	}
+	cutoff := now.Add(-rl.window)
+	kept := rl.hits[key][:0]
+	for _, t := range rl.hits[key] {
+		if t.After(cutoff) {
+			kept = append(kept, t)
+		}
+	}
+	if len(kept) >= rl.limit {
+		rl.hits[key] = kept
+		return false
+	}
+	rl.hits[key] = append(kept, now)
+	return true
+}
+
 // ---------- EntryModule ----------
 type EntryModule struct {
 	baseModule
+	handshakeLimiter *rateLimiter
 }
 
 func NewEntryModule(store *SessionStore, addrMap *AddrMap, nodeID uint32, identity *NodeIdentity, transport, certFile, keyFile string) *EntryModule {
-	e := &EntryModule{baseModule: baseModule{
-		role:      RoleEntry,
-		nodeID:    nodeID,
-		identity:  identity,
-		store:     store,
-		addrMap:   addrMap,
-		transport: transport,
-		certFile:  certFile,
-		keyFile:   keyFile,
-	}}
+	e := &EntryModule{
+		baseModule: baseModule{
+			role:      RoleEntry,
+			nodeID:    nodeID,
+			identity:  identity,
+			store:     store,
+			addrMap:   addrMap,
+			transport: transport,
+			certFile:  certFile,
+			keyFile:   keyFile,
+		},
+		// Не более 10 handshake-попыток в 10 секунд с одного источника
+		handshakeLimiter: newRateLimiter(10, 10*time.Second),
+	}
 	e.handler = e.processPkt
 	return e
 }
@@ -337,6 +377,9 @@ func (e *EntryModule) processPkt(pkt *Packet, src net.Addr) error {
 }
 
 func (e *EntryModule) handleHandshake(pkt *Packet, src net.Addr) error {
+	if !e.handshakeLimiter.allow(src.String(), time.Now()) {
+		return fmt.Errorf("handshake rate limit exceeded for %s", src)
+	}
 	init, err := UnmarshalHandshakeInit(pkt.Payload)
 	if err != nil {
 		return err
@@ -539,12 +582,21 @@ func (x *ExitModule) handleData(pkt *Packet) error {
 // части в схеме Шамира (x = index+1), seq — номер сообщения в сессии.
 func (x *ExitModule) handleFragment(pkt *Packet, plain []byte) {
 	x.fragsMu.Lock()
+	if len(x.frags) > 256 {
+		// Защита от накопления мусора: сбрасываем хранилище фрагментов
+		x.frags = make(map[uint32]map[byte]map[byte][]byte)
+	}
 	if x.frags[pkt.SessionID] == nil {
 		x.frags[pkt.SessionID] = make(map[byte]map[byte][]byte)
 	}
 	group := pkt.FragmentID / FragTotal
 	index := pkt.FragmentID % FragTotal
 	g := x.frags[pkt.SessionID]
+	if len(g) >= 8 {
+		// Не более 8 групп фрагментов на сессию
+		g = make(map[byte]map[byte][]byte)
+		x.frags[pkt.SessionID] = g
+	}
 	if g[group] == nil {
 		g[group] = make(map[byte][]byte)
 	}
@@ -692,6 +744,7 @@ type UniversalNode struct {
 	grpcServer   *grpc.Server
 	grpcAddr     string
 	udpPort      string
+	publicAddr   string // адрес для анонса в реестре (может отличаться от bind)
 	peers        []string // gRPC-адреса из конфигурации
 	addrMap      *AddrMap
 	balancer     *Balancer
@@ -731,6 +784,7 @@ func NewUniversalNode(cfg *Config) *UniversalNode {
 		grpcServer:   grpcSrv,
 		grpcAddr:     cfg.GrpcListen,
 		udpPort:      cfg.Listen,
+		publicAddr:   cfg.PublicAddr,
 		peers:        cfg.Peers,
 		addrMap:      addrMap,
 		maxLoad:      cfg.MaxLoad,
@@ -741,7 +795,7 @@ func NewUniversalNode(cfg *Config) *UniversalNode {
 		country:      cfg.Country,
 		city:         cfg.City,
 	}
-	node.discovery = NewDiscovery(node.nodeID, node.udpPort, node.grpcAddr, node.registry, identity)
+	node.discovery = NewDiscovery(node.nodeID, node.publicAddr, node.grpcAddr, node.registry, identity)
 	directory.RegisterDirectoryServer(grpcSrv, node)
 	return node
 }
@@ -790,18 +844,26 @@ func (n *UniversalNode) Start() error {
 	return nil
 }
 
-// selfInfo — полная запись о себе для реестра и анонсов.
+// selfInfo — полная подписанная запись о себе для реестра и анонсов.
+// ВАЖНО: не вызывать при удержании n.mu (иначе дедлок на RLock).
 func (n *UniversalNode) selfInfo() *NodeInfo {
 	n.mu.RLock()
 	role := n.currentRole
 	n.mu.RUnlock()
+	return n.selfInfoLocked(role)
+}
+
+// selfInfoLocked — сборка записи без захвата замка; вызывать из
+// коде, уже работающего под n.mu (например, ActivateRole).
+func (n *UniversalNode) selfInfoLocked(role NodeRole) *NodeInfo {
 	nodeType := string(RoleIdle)
 	if role != RoleIdle {
 		nodeType = string(role)
 	}
-	return &NodeInfo{
+	ts := time.Now().UnixNano()
+	info := &NodeInfo{
 		ID:        n.nodeID,
-		Address:   n.udpPort,
+		Address:   n.publicAddr,
 		GrpcAddr:  n.grpcAddr,
 		PublicKey: n.identity.EdPub,
 		X25519Pub: n.identity.X25519Pub,
@@ -810,7 +872,11 @@ func (n *UniversalNode) selfInfo() *NodeInfo {
 		Country:   n.country,
 		City:      n.city,
 		LastSeen:  time.Now(),
+		RegTS:     ts,
 	}
+	info.RegSig = Sign(n.identity.EdPriv,
+		RegisterSigData(info.ID, info.Address, info.GrpcAddr, info.PublicKey, info.X25519Pub, ts))
+	return info
 }
 
 // bootstrapPeers — начальная синхронизация с узлами из конфигурации.
@@ -869,7 +935,7 @@ func (n *UniversalNode) pushRegister(addr string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	info := n.selfInfo()
-	_, err = directory.NewDirectoryClient(conn).RegisterNode(ctx, &directory.RegisterRequest{
+	resp, err := directory.NewDirectoryClient(conn).RegisterNode(ctx, &directory.RegisterRequest{
 		NodeId:      info.ID,
 		Address:     info.Address,
 		GrpcAddress: info.GrpcAddr,
@@ -878,8 +944,16 @@ func (n *UniversalNode) pushRegister(addr string) error {
 		Country:     info.Country,
 		City:        info.City,
 		NodeType:    info.NodeType,
+		Signature:   info.RegSig,
+		Timestamp:   info.RegTS,
 	})
-	return err
+	if err != nil {
+		return err
+	}
+	if !resp.Success {
+		return fmt.Errorf("registration rejected by %s: %s", addr, resp.Message)
+	}
+	return nil
 }
 
 func (n *UniversalNode) pullRegistry(addr string) error {
@@ -942,17 +1016,7 @@ func (n *UniversalNode) heartbeatLoop() {
 	ticker := time.NewTicker(5 * time.Second)
 	defer ticker.Stop()
 	for range ticker.C {
-		info, _ := n.registry.GetNode(n.nodeID)
-		if info == nil {
-			info = &NodeInfo{ID: n.nodeID}
-		}
-		info.NodeType = string(n.currentRole)
-		info.Active = true
-		info.LastSeen = time.Now()
-		info.Load = 0.5
-		info.Country = n.country
-		info.City = n.city
-		n.registry.AddOrUpdate(info)
+		n.registry.AddOrUpdate(n.selfInfo())
 	}
 }
 
@@ -975,15 +1039,25 @@ func (n *UniversalNode) sessionCleanupLoop() {
 	}
 }
 
+// regTimestampTolerance — допуск расхождения часов при проверке подписи.
+const regTimestampTolerance = 5 * time.Minute
+
 // gRPC методы
 func (n *UniversalNode) RegisterNode(ctx context.Context, req *directory.RegisterRequest) (*directory.RegisterResponse, error) {
 	var x25519 [32]byte
 	copy(x25519[:], req.X25519Pub)
+
+	// Проверка свежести подписи (защита от replay)
+	if req.Timestamp == 0 || time.Since(time.Unix(0, req.Timestamp)) > regTimestampTolerance ||
+		time.Since(time.Unix(0, req.Timestamp)) < -regTimestampTolerance {
+		return &directory.RegisterResponse{Success: false, Message: "stale or missing timestamp"}, nil
+	}
+
 	nodeType := req.NodeType
 	if nodeType == "" {
-		nodeType = "idle" // mergeInfo в AddOrUpdate сохранит известную роль узла
+		nodeType = "idle" // mergeInfo сохранит известную роль узла
 	}
-	n.registry.AddOrUpdate(&NodeInfo{
+	info := &NodeInfo{
 		ID:        req.NodeId,
 		Address:   req.Address,
 		GrpcAddr:  req.GrpcAddress,
@@ -994,17 +1068,33 @@ func (n *UniversalNode) RegisterNode(ctx context.Context, req *directory.Registe
 		Country:   req.Country,
 		City:      req.City,
 		LastSeen:  time.Now(),
-	})
+		RegSig:    req.Signature,
+		RegTS:     req.Timestamp,
+	}
+	// AddRemote проверяет ed25519-подпись (proof-of-ownership ключа)
+	// и отклоняет захват чужого ID активным узлом.
+	if !n.registry.AddRemote(info) {
+		return &directory.RegisterResponse{Success: false, Message: "registration rejected: bad signature or key collision"}, nil
+	}
 	return &directory.RegisterResponse{Success: true}, nil
 }
 
 func (n *UniversalNode) Heartbeat(ctx context.Context, req *directory.HeartbeatRequest) (*directory.HeartbeatResponse, error) {
-	if info, ok := n.registry.GetNode(req.NodeId); ok {
-		info.Load = req.Load
-		info.LastSeen = time.Now()
-		info.Active = true
-		n.registry.AddOrUpdate(info)
+	info, ok := n.registry.GetNode(req.NodeId)
+	if !ok || len(info.PublicKey) == 0 {
+		return &directory.HeartbeatResponse{Success: false}, nil
 	}
+	if req.Timestamp == 0 || time.Since(time.Unix(0, req.Timestamp)) > regTimestampTolerance ||
+		time.Since(time.Unix(0, req.Timestamp)) < -regTimestampTolerance {
+		return &directory.HeartbeatResponse{Success: false}, nil
+	}
+	if !Verify(info.PublicKey, HeartbeatSigData(req.NodeId, req.Load, req.Timestamp), req.Signature) {
+		return &directory.HeartbeatResponse{Success: false}, nil
+	}
+	info.Load = req.Load
+	info.LastSeen = time.Now()
+	info.Active = true
+	n.registry.AddOrUpdate(info)
 	return &directory.HeartbeatResponse{Success: true}, nil
 }
 
@@ -1043,19 +1133,10 @@ func (n *UniversalNode) ActivateRole(role NodeRole) error {
 	n.activeModule = mod
 	n.currentRole = role
 
-	// Обновляем реестр, сохраняя все поля
-	existing, _ := n.registry.GetNode(n.nodeID)
-	if existing == nil {
-		existing = &NodeInfo{ID: n.nodeID}
-	}
-	existing.NodeType = string(role)
-	existing.Active = true
-	existing.LastSeen = time.Now()
-	existing.Country = n.country
-	existing.City = n.city
-	existing.Address = n.udpPort
-	n.registry.AddOrUpdate(existing)
+	// Обновляем реестр полной подписанной записью (роль изменена).
+	// Замок уже удерживается: используем selfInfoLocked без RLock.
+	n.registry.AddOrUpdate(n.selfInfoLocked(role))
 
-	log.Printf("[Node %d] ActivateRole: role %s activated, registry updated (country=%s)", n.nodeID, role, existing.Country)
+	log.Printf("[Node %d] ActivateRole: role %s activated, registry updated (country=%s)", n.nodeID, role, n.country)
 	return nil
 }

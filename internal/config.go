@@ -8,9 +8,10 @@ import (
 
 type Config struct {
 	NodeID      uint32   `yaml:"node_id"`
-	Listen      string   `yaml:"listen"`      // UDP порт для трафика
-	GrpcListen  string   `yaml:"grpc_listen"` // gRPC порт
-	Peers       []string `yaml:"peers"`       // gRPC-адреса известных узлов (bootstrap для узла)
+	Listen      string   `yaml:"listen"`       // адрес bind для трафика
+	PublicAddr  string   `yaml:"public_addr"`  // адрес для анонса в реестре (если узел за NAT)
+	GrpcListen  string   `yaml:"grpc_listen"`  // gRPC порт
+	Peers       []string `yaml:"peers"`        // gRPC-адреса известных узлов (bootstrap для узла)
 	Transport   string   `yaml:"transport"`   // "udp" или "tls"
 	CertFile    string   `yaml:"cert_file"`
 	KeyFile     string   `yaml:"key_file"`
@@ -39,6 +40,9 @@ func LoadConfig(path string) (*Config, error) {
 	}
 	if cfg.MaxLoad == 0 {
 		cfg.MaxLoad = 0.8
+	}
+	if cfg.PublicAddr == "" {
+		cfg.PublicAddr = cfg.Listen
 	}
 	return &cfg, nil
 }

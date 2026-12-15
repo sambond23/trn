@@ -1,5 +1,6 @@
 node_id: 3
 listen: "127.0.0.1:4435"
+public_addr: ""
 grpc_listen: "127.0.0.1:50053"
 peers:
   - "127.0.0.1:50051"

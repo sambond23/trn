@@ -203,14 +203,19 @@ func (d *Discovery) pullRegistry(addr string) error {
 }
 
 func (d *Discovery) pushRegister(addr string) error {
+	ts := time.Now().UnixNano()
+	req := &directory.RegisterRequest{
+		NodeId:      d.nodeID,
+		Address:     d.udpAddr,
+		GrpcAddress: d.grpcAddr,
+		PublicKey:   d.identity.EdPub,
+		X25519Pub:   d.identity.X25519Pub[:],
+		Timestamp:   ts,
+	}
+	req.Signature = Sign(d.identity.EdPriv,
+		RegisterSigData(req.NodeId, req.Address, req.GrpcAddress, req.PublicKey, d.identity.X25519Pub, ts))
 	return d.grpcCall(addr, func(ctx context.Context, client directory.DirectoryClient) error {
-		_, err := client.RegisterNode(ctx, &directory.RegisterRequest{
-			NodeId:      d.nodeID,
-			Address:     d.udpAddr,
-			GrpcAddress: d.grpcAddr,
-			PublicKey:   d.identity.EdPub,
-			X25519Pub:   d.identity.X25519Pub[:],
-		})
+		_, err := client.RegisterNode(ctx, req)
 		return err
 	})
 }

@@ -23,6 +23,8 @@ message NodeInfo {
   double load = 9;
   int64 last_seen = 10;
   string grpc_address = 11;  // gRPC адрес узла (gossip, регистрация)
+  bytes register_sig = 12;   // ed25519-подпись узла своей регистрации
+  int64 register_ts = 13;    // timestamp подписанной регистрации
 }
 
 message RegisterRequest {
@@ -34,6 +36,8 @@ message RegisterRequest {
   string city = 6;
   string grpc_address = 7;
   string node_type = 8;         // текущая роль узла (entry/mid/exit)
+  bytes signature = 9;          // ed25519-подпись узла (proof-of-ownership ключа)
+  int64 timestamp = 10;         // время подписания (unix nanoseconds)
 }
 
 message RegisterResponse {
@@ -44,6 +48,8 @@ message RegisterResponse {
 message HeartbeatRequest {
   uint32 node_id = 1;
   double load = 2;
+  bytes signature = 3;          // ed25519-подпись узла
+  int64 timestamp = 4;          // время подписания (unix nanoseconds)
 }
 
 message HeartbeatResponse {

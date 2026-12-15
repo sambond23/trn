@@ -77,11 +77,20 @@ func (c *TRNClient) Connect() error {
 			log.Printf("[Client] sync from %s failed: %v", addr, err)
 			continue
 		}
+		accepted := 0
 		for _, pb := range resp.Nodes {
-			c.registry.AddOrUpdate(FromProto(pb))
+			info := FromProto(pb)
+			// Отклоняем записи с невалидной подписью регистрации:
+			// защита от подмены узлов в реестре
+			if !verifyRegistration(info) {
+				log.Printf("[Client] ignoring node %d: bad registration signature", info.ID)
+				continue
+			}
+			c.registry.AddOrUpdate(info)
+			accepted++
 		}
 		gconn.Close()
-		log.Printf("[Client] loaded %d nodes from %s", len(resp.Nodes), addr)
+		log.Printf("[Client] loaded %d nodes from %s (%d accepted)", len(resp.Nodes), addr, accepted)
 		if len(resp.Nodes) > 0 {
 			loaded = true
 			break

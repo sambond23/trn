@@ -34,6 +34,8 @@ type NodeInfo struct {
 	Load          float64                `protobuf:"fixed64,9,opt,name=load,proto3" json:"load,omitempty"`
 	LastSeen      int64                  `protobuf:"varint,10,opt,name=last_seen,json=lastSeen,proto3" json:"last_seen,omitempty"`
 	GrpcAddress   string                 `protobuf:"bytes,11,opt,name=grpc_address,json=grpcAddress,proto3" json:"grpc_address,omitempty"` // gRPC адрес узла (gossip, регистрация)
+	RegisterSig   []byte                 `protobuf:"bytes,12,opt,name=register_sig,json=registerSig,proto3" json:"register_sig,omitempty"` // ed25519-подпись узла своей регистрации
+	RegisterTs    int64                  `protobuf:"varint,13,opt,name=register_ts,json=registerTs,proto3" json:"register_ts,omitempty"`   // timestamp подписанной регистрации
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -145,6 +147,20 @@ func (x *NodeInfo) GetGrpcAddress() string {
 	return ""
 }
 
+func (x *NodeInfo) GetRegisterSig() []byte {
+	if x != nil {
+		return x.RegisterSig
+	}
+	return nil
+}
+
+func (x *NodeInfo) GetRegisterTs() int64 {
+	if x != nil {
+		return x.RegisterTs
+	}
+	return 0
+}
+
 type RegisterRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	NodeId        uint32                 `protobuf:"varint,1,opt,name=node_id,json=nodeId,proto3" json:"node_id,omitempty"`
@@ -155,6 +171,8 @@ type RegisterRequest struct {
 	City          string                 `protobuf:"bytes,6,opt,name=city,proto3" json:"city,omitempty"`
 	GrpcAddress   string                 `protobuf:"bytes,7,opt,name=grpc_address,json=grpcAddress,proto3" json:"grpc_address,omitempty"`
 	NodeType      string                 `protobuf:"bytes,8,opt,name=node_type,json=nodeType,proto3" json:"node_type,omitempty"` // текущая роль узла (entry/mid/exit)
+	Signature     []byte                 `protobuf:"bytes,9,opt,name=signature,proto3" json:"signature,omitempty"`               // ed25519-подпись узла (proof-of-ownership ключа)
+	Timestamp     int64                  `protobuf:"varint,10,opt,name=timestamp,proto3" json:"timestamp,omitempty"`             // время подписания (unix nanoseconds)
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -245,6 +263,20 @@ func (x *RegisterRequest) GetNodeType() string {
 	return ""
 }
 
+func (x *RegisterRequest) GetSignature() []byte {
+	if x != nil {
+		return x.Signature
+	}
+	return nil
+}
+
+func (x *RegisterRequest) GetTimestamp() int64 {
+	if x != nil {
+		return x.Timestamp
+	}
+	return 0
+}
+
 type RegisterResponse struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Success       bool                   `protobuf:"varint,1,opt,name=success,proto3" json:"success,omitempty"`
@@ -301,6 +333,8 @@ type HeartbeatRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	NodeId        uint32                 `protobuf:"varint,1,opt,name=node_id,json=nodeId,proto3" json:"node_id,omitempty"`
 	Load          float64                `protobuf:"fixed64,2,opt,name=load,proto3" json:"load,omitempty"`
+	Signature     []byte                 `protobuf:"bytes,3,opt,name=signature,proto3" json:"signature,omitempty"`  // ed25519-подпись узла
+	Timestamp     int64                  `protobuf:"varint,4,opt,name=timestamp,proto3" json:"timestamp,omitempty"` // время подписания (unix nanoseconds)
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -345,6 +379,20 @@ func (x *HeartbeatRequest) GetNodeId() uint32 {
 func (x *HeartbeatRequest) GetLoad() float64 {
 	if x != nil {
 		return x.Load
+	}
+	return 0
+}
+
+func (x *HeartbeatRequest) GetSignature() []byte {
+	if x != nil {
+		return x.Signature
+	}
+	return nil
+}
+
+func (x *HeartbeatRequest) GetTimestamp() int64 {
+	if x != nil {
+		return x.Timestamp
 	}
 	return 0
 }
@@ -581,7 +629,7 @@ var File_directory_proto protoreflect.FileDescriptor
 
 const file_directory_proto_rawDesc = "" +
 	"\n" +
-	"\x0fdirectory.proto\x12\tdirectory\"\xa9\x02\n" +
+	"\x0fdirectory.proto\x12\tdirectory\"\xed\x02\n" +
 	"\bNodeInfo\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\rR\x02id\x12\x18\n" +
 	"\aaddress\x18\x02 \x01(\tR\aaddress\x12\x1d\n" +
@@ -596,7 +644,10 @@ const file_directory_proto_rawDesc = "" +
 	"\x04load\x18\t \x01(\x01R\x04load\x12\x1b\n" +
 	"\tlast_seen\x18\n" +
 	" \x01(\x03R\blastSeen\x12!\n" +
-	"\fgrpc_address\x18\v \x01(\tR\vgrpcAddress\"\xf0\x01\n" +
+	"\fgrpc_address\x18\v \x01(\tR\vgrpcAddress\x12!\n" +
+	"\fregister_sig\x18\f \x01(\fR\vregisterSig\x12\x1f\n" +
+	"\vregister_ts\x18\r \x01(\x03R\n" +
+	"registerTs\"\xac\x02\n" +
 	"\x0fRegisterRequest\x12\x17\n" +
 	"\anode_id\x18\x01 \x01(\rR\x06nodeId\x12\x18\n" +
 	"\aaddress\x18\x02 \x01(\tR\aaddress\x12\x1d\n" +
@@ -607,13 +658,18 @@ const file_directory_proto_rawDesc = "" +
 	"\acountry\x18\x05 \x01(\tR\acountry\x12\x12\n" +
 	"\x04city\x18\x06 \x01(\tR\x04city\x12!\n" +
 	"\fgrpc_address\x18\a \x01(\tR\vgrpcAddress\x12\x1b\n" +
-	"\tnode_type\x18\b \x01(\tR\bnodeType\"F\n" +
+	"\tnode_type\x18\b \x01(\tR\bnodeType\x12\x1c\n" +
+	"\tsignature\x18\t \x01(\fR\tsignature\x12\x1c\n" +
+	"\ttimestamp\x18\n" +
+	" \x01(\x03R\ttimestamp\"F\n" +
 	"\x10RegisterResponse\x12\x18\n" +
 	"\asuccess\x18\x01 \x01(\bR\asuccess\x12\x18\n" +
-	"\amessage\x18\x02 \x01(\tR\amessage\"?\n" +
+	"\amessage\x18\x02 \x01(\tR\amessage\"{\n" +
 	"\x10HeartbeatRequest\x12\x17\n" +
 	"\anode_id\x18\x01 \x01(\rR\x06nodeId\x12\x12\n" +
-	"\x04load\x18\x02 \x01(\x01R\x04load\"-\n" +
+	"\x04load\x18\x02 \x01(\x01R\x04load\x12\x1c\n" +
+	"\tsignature\x18\x03 \x01(\fR\tsignature\x12\x1c\n" +
+	"\ttimestamp\x18\x04 \x01(\x03R\ttimestamp\"-\n" +
 	"\x11HeartbeatResponse\x12\x18\n" +
 	"\asuccess\x18\x01 \x01(\bR\asuccess\"?\n" +
 	"\x0fGetNodesRequest\x12\x12\n" +

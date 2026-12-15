@@ -117,16 +117,17 @@ func (g *Gossip) AddPeer(addr string) {
 	g.addPeerLocked(addr)
 }
 
-// Merge сливает чужой реестр в свой, не затирая известные поля
-// (ключи, роль, адреса) более свежими пустыми значениями.
+// Merge сливает чужой реестр в свой. Каждая запись проходит проверку
+// подписи регистрации (AddRemote): gossip не может вносить записи
+// с невалидной подписью или захватом чужого ID.
 func (r *Registry) Merge(other *Registry) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	for id, info := range other.nodes {
-		if existing, ok := r.nodes[id]; !ok {
-			r.nodes[id] = info
-		} else if info.LastSeen.After(existing.LastSeen) {
-			r.nodes[id] = mergeInfo(existing, info)
-		}
+	other.mu.RLock()
+	nodes := make([]*NodeInfo, 0, len(other.nodes))
+	for _, info := range other.nodes {
+		nodes = append(nodes, info)
+	}
+	other.mu.RUnlock()
+	for _, info := range nodes {
+		r.AddRemote(info)
 	}
 }
