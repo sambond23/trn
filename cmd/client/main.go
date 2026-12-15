@@ -25,11 +25,26 @@ func main() {
 		log.Fatalf("exit select: %v", err)
 	}
 	if *message != "" {
-		// Неинтерактивный режим: отправить одно сообщение и дождаться ответа.
-		if err := cli.SendData([]byte(*message)); err != nil {
-			log.Fatalf("send: %v", err)
+		// Неинтерактивный режим: отправить сообщение и дождаться ответа.
+		// UDP не обнаруживает потерю (мёртвый exit молча съедает пакеты),
+		// поэтому при отсутствии ответа делается одна повторная попытка
+		// на новой сессии.
+		const attempts = 2
+		for i := 1; i <= attempts; i++ {
+			before := cli.ResponseCount()
+			if err := cli.SendData([]byte(*message)); err != nil {
+				log.Fatalf("send: %v", err)
+			}
+			time.Sleep(*wait)
+			if cli.ResponseCount() > before {
+				return
+			}
+			if i < attempts {
+				log.Printf("no response after %s, retrying on a fresh session (%d/%d)", *wait, i, attempts)
+				cli.DropSession()
+			}
 		}
-		time.Sleep(*wait)
+		log.Printf("message sent, but no response received within %s", *wait)
 		return
 	}
 	cli.Run()

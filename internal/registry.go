@@ -28,9 +28,9 @@ type NodeInfo struct {
 }
 
 type Registry struct {
-	mu        sync.RWMutex
-	nodes     map[uint32]*NodeInfo
-	pinStore  *PinStore // необязательно: обновляет Known TLS-пины при приёме записей
+	mu       sync.RWMutex
+	nodes    map[uint32]*NodeInfo
+	pinStore *PinStore // необязательно: обновляет Known TLS-пины при приёме записей
 }
 
 func NewRegistry() *Registry {

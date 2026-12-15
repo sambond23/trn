@@ -491,7 +491,7 @@ type Session struct {
 	ID         uint32
 	Keys       [][]byte // сессионный ключ каждого хопа; узел хранит только свой
 	RouteNodes []uint32
-	ClientAddr string   // адрес клиента (заполняется Entry-узлом)
+	ClientAddr string // адрес клиента (заполняется Entry-узлом)
 	Expires    time.Time
 }
 

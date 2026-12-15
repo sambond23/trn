@@ -10,6 +10,7 @@ import (
 	"math/rand"
 	"net"
 	"os"
+	"sync/atomic"
 	"time"
 	"trn/proto/directory"
 
@@ -26,22 +27,32 @@ const (
 )
 
 type TRNClient struct {
-	registry     *Registry
-	pins         *PinStore
-	bootNodes    []string
-	selectedExit uint32
-	session      *Session
-	udpConn      *net.UDPConn // постоянный сокет: отправка и приём ответов
-	pktCh        chan *Packet
-	msgSeq       int // номер сообщения в сессии (для групп фрагментов)
+	registry         *Registry
+	pins             *PinStore
+	bootNodes        []string
+	exitCountry      string // желаемая страна exit-узла (для повторного выбора)
+	selectedExit     uint32
+	session          *Session
+	udpConn          *net.UDPConn // постоянный сокет: отправка и приём ответов
+	pktCh            chan *Packet
+	msgSeq           int // номер сообщения в сессии (для групп фрагментов)
+	lastSendTime     time.Time
+	lastResponseTime time.Time
+	respCount        atomic.Int64
 }
+
+// responseGrace — если после отправки дольше этого времени не пришёл
+// ответ, путь через exit считается подозрительным (UDP не обнаруживает
+// потерю: мёртвый exit молча съедает пакеты), сессия сбрасывается.
+const responseGrace = 20 * time.Second
 
 func NewTRNClient(cfg *Config) *TRNClient {
 	c := &TRNClient{
-		registry:  NewRegistry(),
-		pins:      NewPinStore(),
-		bootNodes: cfg.BootNodes,
-		pktCh:     make(chan *Packet, 64),
+		registry:    NewRegistry(),
+		pins:        NewPinStore(),
+		bootNodes:   cfg.BootNodes,
+		exitCountry: cfg.ExitCountry,
+		pktCh:       make(chan *Packet, 64),
 	}
 	if cfg.Transport == "tls" {
 		log.Printf("[Client] warning: TLS transport supported only between nodes; client uses UDP")
@@ -171,6 +182,20 @@ func formatCountry(country string) string {
 	return " in " + country
 }
 
+// ensureExit гарантирует, что selectedExit указывает на живого exit-узла.
+// Узел при перезапуске получает новый ID — старый выбор устаревает,
+// поэтому при отсутствии или протухании записи (>30с) exit выбирается заново.
+func (c *TRNClient) ensureExit() error {
+	if c.selectedExit != 0 {
+		if n, ok := c.registry.GetNode(c.selectedExit); ok && time.Since(n.LastSeen) <= 30*time.Second {
+			return nil
+		}
+		log.Printf("[Client] selected exit %d is stale, re-selecting", c.selectedExit)
+	}
+	_, err := c.SelectExit(c.exitCountry)
+	return err
+}
+
 // BuildRoute строит маршрут entry -> mid -> exit из разных узлов.
 func (c *TRNClient) BuildRoute() ([]uint32, error) {
 	entries := c.registry.GetNodes("entry", "")
@@ -248,14 +273,14 @@ func (c *TRNClient) handshake(entry *NodeInfo, route []uint32) (*Session, error)
 	init.Signature = Sign(edPriv, init.SigData())
 
 	pkt := &Packet{
-		Version:        Version,
-		HopIndex:       0,
-		TotalHops:      byte(len(route)),
-		Flags:          FlagHandshake,
-		SessionID:      sessionID,
-		RouteVector:    routeBytes,
-		PayloadLen:     uint16(len(init.Marshal())),
-		Payload:        init.Marshal(),
+		Version:     Version,
+		HopIndex:    0,
+		TotalHops:   byte(len(route)),
+		Flags:       FlagHandshake,
+		SessionID:   sessionID,
+		RouteVector: routeBytes,
+		PayloadLen:  uint16(len(init.Marshal())),
+		Payload:     init.Marshal(),
 	}
 	entryAddr, err := net.ResolveUDPAddr("udp", entry.Address)
 	if err != nil {
@@ -353,6 +378,7 @@ func (c *TRNClient) encryptOnion(data []byte) ([]byte, error) {
 }
 
 func (c *TRNClient) SendData(data []byte) error {
+	c.dropStaleSession()
 	err := c.sendWithSession(data)
 	if err != nil && c.session != nil {
 		// Ключи сессии устарели (например, узел ротировал ключи):
@@ -363,6 +389,38 @@ func (c *TRNClient) SendData(data []byte) error {
 	return err
 }
 
+// dropStaleSession сбрасывает сессию, если её путь, вероятно, мёртв:
+//   - exit сессии отсутствует, сменил роль или его запись устарела;
+//   - с момента последней отправки давно (> responseGrace) и ответа так и не было.
+func (c *TRNClient) dropStaleSession() {
+	if c.session == nil || len(c.session.RouteNodes) == 0 {
+		return
+	}
+	exitID := c.session.RouteNodes[len(c.session.RouteNodes)-1]
+	if n, ok := c.registry.GetNode(exitID); !ok ||
+		n.NodeType != "exit" || time.Since(n.LastSeen) > 30*time.Second {
+		log.Printf("[Client] session exit %d is no longer valid, re-handshaking", exitID)
+		c.session = nil
+		return
+	}
+	if c.lastSendTime.After(c.lastResponseTime) && time.Since(c.lastSendTime) > responseGrace {
+		log.Printf("[Client] no response since last send, session path suspected dead, re-handshaking")
+		c.session = nil
+	}
+}
+
+// DropSession принудительно сбрасывает сессию и выбор exit
+// (следующая отправка выполнит новый handshake).
+func (c *TRNClient) DropSession() {
+	c.session = nil
+	c.selectedExit = 0
+}
+
+// ResponseCount — число полученных ответов (для режима --message).
+func (c *TRNClient) ResponseCount() int64 {
+	return c.respCount.Load()
+}
+
 func (c *TRNClient) sendWithSession(data []byte) error {
 	// Новая сессия: или первый запуск, или израсходованы FragmentID
 	// (1 байт: ~85 трёхфрагментных сообщений на сессию).
@@ -370,6 +428,10 @@ func (c *TRNClient) sendWithSession(data []byte) error {
 		// Реестр мог устареть (ротация ключей, смена состава сети)
 		if err := c.refreshRegistry(); err != nil {
 			log.Printf("[Client] registry refresh failed (using cached): %v", err)
+		}
+		// Выбранный exit мог умереть/перезапуститься — перепроверяем
+		if err := c.ensureExit(); err != nil {
+			return err
 		}
 		route, err := c.BuildRoute()
 		if err != nil {
@@ -381,6 +443,9 @@ func (c *TRNClient) sendWithSession(data []byte) error {
 		}
 		sess, err := c.handshake(entry, route)
 		if err != nil {
+			// Возможно, выбранный узел фактически мёртв, хотя запись ещё
+			// не устарела: при следующей попытке exit будет перепроверен.
+			c.selectedExit = 0
 			return err
 		}
 		c.session = sess
@@ -442,12 +507,17 @@ func (c *TRNClient) sendPacket(pkt *Packet) error {
 	if err != nil {
 		return err
 	}
-	_, err = c.udpConn.WriteToUDP(pkt.Marshal(), entryAddr)
-	return err
+	if _, err := c.udpConn.WriteToUDP(pkt.Marshal(), entryAddr); err != nil {
+		return err
+	}
+	c.lastSendTime = time.Now()
+	return nil
 }
 
 // handleReturn расшифровывает ответ целевого сервера ключом exit-слоя.
 func (c *TRNClient) handleReturn(pkt *Packet) {
+	c.lastResponseTime = time.Now()
+	c.respCount.Add(1)
 	if c.session == nil || len(c.session.Keys) == 0 {
 		log.Printf("[Client] response received but no active session")
 		return

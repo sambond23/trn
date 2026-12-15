@@ -762,10 +762,10 @@ type UniversalNode struct {
 	grpcServer   *grpc.Server
 	grpcAddr     string
 	udpPort      string
-	publicAddr   string // адрес для анонса в реестре (может отличаться от bind)
-	grpcPublic   string // gRPC-адрес для анонса в реестре
-	seedDomain   string // домен seed-узлов сети
-	seedPort     int    // gRPC-порт seed-узлов
+	publicAddr   string          // адрес для анонса в реестре (может отличаться от bind)
+	grpcPublic   string          // gRPC-адрес для анонса в реестре
+	seedDomain   string          // домен seed-узлов сети
+	seedPort     int             // gRPC-порт seed-узлов
 	pulledFrom   map[string]bool // адреса, от которых уже загружен реестр
 	addrMap      *AddrMap
 	balancer     *Balancer

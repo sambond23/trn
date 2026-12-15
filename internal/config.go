@@ -12,21 +12,21 @@ import (
 )
 
 type Config struct {
-	NodeID      uint32   `yaml:"node_id"`      // 0 = автогенерация
-	Listen      string   `yaml:"listen"`       // bind-адрес для трафика (деф. ":4433")
-	PublicAddr  string   `yaml:"public_addr"`  // публичный "ip:порт_трафика" для анонса (за NAT)
-	GrpcListen  string   `yaml:"grpc_listen"`  // bind-адрес gRPC (деф. ":50051")
-	SeedDomain  string   `yaml:"seed_domain"`  // домен seed-узлов (A/AAAA-записи = адреса узлов)
-	SeedPort    int      `yaml:"seed_port"`    // gRPC-порт seed-узлов (деф. 50051)
-	Transport   string   `yaml:"transport"`    // "udp" или "tls"
-	CertFile    string   `yaml:"cert_file"`
-	KeyFile     string   `yaml:"key_file"`
-	Country     string   `yaml:"country"`
-	City        string   `yaml:"city"`
-	ExitAddr    string   `yaml:"exit_addr"`    // для Exit-узла (может быть пустым)
-	MaxLoad     float64  `yaml:"max_load"`     // для балансировки
-	InitialRole string   `yaml:"initial_role"` // опционально, если хотите вручную задать
-	KeyRotation string   `yaml:"key_rotation"` // период ротации ключей узла (напр. "24h", "0" — выключить)
+	NodeID      uint32  `yaml:"node_id"`     // 0 = автогенерация
+	Listen      string  `yaml:"listen"`      // bind-адрес для трафика (деф. ":4433")
+	PublicAddr  string  `yaml:"public_addr"` // публичный "ip:порт_трафика" для анонса (за NAT)
+	GrpcListen  string  `yaml:"grpc_listen"` // bind-адрес gRPC (деф. ":50051")
+	SeedDomain  string  `yaml:"seed_domain"` // домен seed-узлов (A/AAAA-записи = адреса узлов)
+	SeedPort    int     `yaml:"seed_port"`   // gRPC-порт seed-узлов (деф. 50051)
+	Transport   string  `yaml:"transport"`   // "udp" или "tls"
+	CertFile    string  `yaml:"cert_file"`
+	KeyFile     string  `yaml:"key_file"`
+	Country     string  `yaml:"country"`
+	City        string  `yaml:"city"`
+	ExitAddr    string  `yaml:"exit_addr"`    // для Exit-узла (может быть пустым)
+	MaxLoad     float64 `yaml:"max_load"`     // для балансировки
+	InitialRole string  `yaml:"initial_role"` // опционально, если хотите вручную задать
+	KeyRotation string  `yaml:"key_rotation"` // период ротации ключей узла (напр. "24h", "0" — выключить)
 
 	// Клиентские поля
 	BootNodes   []string `yaml:"boot_nodes"`   // gRPC-адреса (или домены) узлов для получения реестра
