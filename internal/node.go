@@ -661,7 +661,14 @@ func sessKeys(x *ExitModule, pkt *Packet) []byte {
 
 func (x *ExitModule) sendToTarget(data []byte, pkt *Packet, key []byte) {
 	if x.targetAddr == "" {
-		log.Printf("[Exit] target address is not configured, dropping %d bytes", len(data))
+		// Демо-режим: внешнего назначения нет — exit печатает сообщение
+		// в свой лог и подтверждает его доставку клиенту (TRN-ACK).
+		preview := string(data)
+		if len(preview) > 200 {
+			preview = preview[:200] + "..."
+		}
+		log.Printf("[Exit] DEMO: received %d bytes: %s", len(data), preview)
+		x.sendResponse(pkt, key, []byte(fmt.Sprintf("TRN-ACK: received %d bytes", len(data))))
 		return
 	}
 	conn, err := net.DialTimeout("tcp", x.targetAddr, 10*time.Second)
@@ -684,10 +691,12 @@ func (x *ExitModule) sendToTarget(data []byte, pkt *Packet, key []byte) {
 		log.Printf("[Exit] no response from %s: %v", x.targetAddr, err)
 		return
 	}
-	resp := buf[:n]
+	x.sendResponse(pkt, key, buf[:n])
+}
 
-	// Ответ шифруется ключом exit-слоя: расшифрует только клиент,
-	// entry/mid пересылают его вслепую.
+// sendResponse шифрует ответ ключом exit-слоя (расшифрует только клиент,
+// entry/mid пересылают его вслепую) и отправляет по маршруту обратно.
+func (x *ExitModule) sendResponse(pkt *Packet, key []byte, resp []byte) {
 	if key == nil {
 		log.Printf("[Exit] session key missing, response dropped")
 		return
@@ -706,7 +715,7 @@ func (x *ExitModule) sendToTarget(data []byte, pkt *Packet, key []byte) {
 		log.Printf("[Exit] failed to send response back: %v", err)
 		return
 	}
-	log.Printf("[Exit] response (%d bytes) sent back to client", n)
+	log.Printf("[Exit] response (%d bytes) sent back to client", len(resp))
 }
 
 // ---------- Balancer ----------

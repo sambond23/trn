@@ -57,18 +57,24 @@ go build -o trn-client.exe .\cmd\client
 
 ### Шаг 1. Соберите бинарники (раздел 2)
 
-### Шаг 2. Поднимите целевой сервер (эхо на порту 9911)
+### Шаг 2. Целевой сервер — не нужен (демо-режим)
 
-Узел с ролью exit отправляет данные на `exit_addr` (в конфигах —
-`127.0.0.1:9911`). Для демо подойдёт эхо-сервер. PowerShell (в отдельном
-окне, оставьте открытым):
+Узел с ролью `exit` отправляет расшифрованные данные на `exit_addr` из
+конфига. В демо-конфигах он **пустой** — это демо-режим: exit печатает
+полученное сообщение в свой лог (`[Exit] DEMO: received N bytes: ...`)
+и возвращает клиенту подтверждение (`[TRN] response: TRN-ACK: received N bytes`).
+Никаких внешних серверов запускать не нужно.
+
+Хотите проверить доставку в реальный сервис — укажите `exit_addr`
+(например `google.com:80` или свой сервер) во всех трёх конфигах.
+Для локального теста доставки подойдёт эхо-сервер (PowerShell, отдельное окно):
 
 ```powershell
 $l=[System.Net.Sockets.TcpListener]new('127.0.0.1',9911);$l.Start();Write-Host "echo on 9911"
 while($true){$c=$l.AcceptTcpClient();$st=$c.GetStream();$b=New-Object byte[] 65536;$n=$st.Read($b,0,65536);if($n -gt 0){$r=[System.Text.Encoding]::UTF8.GetBytes("ECHO:"+[System.Text.Encoding]::UTF8.GetString($b,0,$n));$st.Write($r,0,$r.Length)};$c.Close()}
 ```
 
-(На Linux: `nc -lk 9911` или любой TCP-эхо.)
+(На Linux: `nc -lk 9911`.) И поставьте `exit_addr: "127.0.0.1:9911"` во всех трёх `configs/node*.yaml`.
 
 ### Шаг 3. Запустите три узла (в трёх окнах, по порядку)
 
@@ -89,7 +95,8 @@ trn-node.exe --config=configs\node2.yaml
 
 ### Шаг 4. Проверка
 
-В логах каждого узла должно появиться:
+**Подождите ~20 секунд** после запуска всех трёх узлов — роли
+распределяются автоматически. В логах каждого узла должно появиться:
 
 ```
 [Node <id>] joined network via seed 127.0.0.1:500xx     (не у seed-узла)
@@ -97,6 +104,9 @@ trn-node.exe --config=configs\node2.yaml
 [Node <min_id>] I am the announcer: network entry point is 127.0.0.1:44xx
 [Gossip] merged from ...                                (реестр синхронизирован)
 ```
+
+Клиент, запущенный раньше, сам подождёт появления ролей
+(`network roles not ready yet, waiting ...`).
 
 ### Шаг 5. Клиент
 
@@ -108,15 +118,23 @@ trn-client.exe --config=configs\client.yaml --message "привет трн" --wa
 trn-client.exe --config=configs\client.yaml
 ```
 
-Ожидаемый вывод:
+Ожидаемый вывод (демо-режим):
 
 ```
 [Client] loaded 3 nodes from 127.0.0.1:50051 (3 accepted)
 [Client] network entry point (announcer): node <id> at 127.0.0.1:44xx
 Built route: entry=... mid=... exit=...
 [Client] handshake complete, session ... established
-[TRN] response (N bytes): ECHO:привет трн
+[TRN] response (N bytes): TRN-ACK: received 10 bytes
 ```
+
+А в логе узла с ролью exit — само сообщение:
+
+```
+[Exit] DEMO: received 10 bytes: привет трн
+```
+
+С заполненным `exit_addr` вместо TRN-ACK придёт ответ целевого сервера.
 
 ### Что можно проверить дальше
 
@@ -226,9 +244,8 @@ boot_nodes:
 | `seed resolve ... failed: no such host` | seed-домен не резолвится. Для локалки: hosts-запись или список `host:port` (см. B3) |
 | `connection refused` при старте узла | соседние узлы ещё не запущены — узел повторит попытку каждые 10с, это не ошибка |
 | `address already in use` | порт занят: поменяйте `listen`/`grpc_listen` (и seed-список у всех узлов) |
-| `no exit nodes` у клиента | роли ещё не распределены (ждите ~15–20с после старта всех узлов) или не все узлы в сети |
-| `not enough nodes: entries=0 ...` | не хватает узлов с ролью: подождите role guard (до 30с) или проверьте, что живы ≥3 узла |
-| `[Exit] target address is not configured, dropping` | узел получил роль exit, но `exit_addr` пуст — задайте адрес |
+| `no exit nodes` / `not enough nodes: entries=0 mids=0` у клиента | не все узлы запущены, либо прошло <20с после их старта (роли распределяются автоматически; клиент сам ждёт до 20с). Проверьте в логах всех трёх узлов строку `assigned role` |
+| `[Exit] DEMO: received ...` в логе | это норма: демо-режим (пустой `exit_addr`) — сообщение принято и подтверждено клиенту |
 | `TLS fingerprint mismatch ... (possible MitM)` | узел на адресе сменил сертификат (перезапуск с новым ID). Пин обновится сам, когда новая подписанная запись дойдёт по gossip'у (секунды). Если не обновляется — проверьте, не клонируете ли вы чужой узел на тот же адрес |
 | `registration rejected: bad signature or key collision` | кто-то пытается выдать себя за узел с чужим ID — защита сработала. Легитимная ротация ключей принимается подписью старого ключа |
 | Клиент долго коннектится, первый boot-node отваливается по таймауту | клиент идёт по списку `boot_nodes` дальше — нормальное поведение; уберите мёртвый адрес из списка |

@@ -76,10 +76,35 @@ func (c *TRNClient) Connect() error {
 	if err := c.refreshRegistry(); err != nil {
 		return err
 	}
+	// Роли распределяются ~15-20 секунд после запуска всех узлов;
+	// если клиент запущен раньше — ждём появления ролей.
+	c.waitRolesReady(20 * time.Second)
 	if a, ok := c.registry.AnnouncerNode(); ok {
 		log.Printf("[Client] network entry point (announcer): node %d at %s", a.ID, a.Address)
 	}
 	return nil
+}
+
+// waitRolesReady ждёт, пока в реестре появятся все три роли (entry/mid/exit),
+// периодически обновляя реестр. Если роли не появились за timeout — выходит
+// (следующий шаг сообщит понятную ошибку).
+func (c *TRNClient) waitRolesReady(timeout time.Duration) {
+	deadline := time.Now().Add(timeout)
+	for {
+		if len(c.registry.GetNodes("entry", "")) > 0 &&
+			len(c.registry.GetNodes("mid", "")) > 0 &&
+			len(c.registry.GetNodes("exit", "")) > 0 {
+			return
+		}
+		if !time.Now().Before(deadline) {
+			return
+		}
+		log.Printf("[Client] network roles not ready yet, waiting up to %s ...", timeout)
+		time.Sleep(2 * time.Second)
+		if err := c.refreshRegistry(); err != nil {
+			log.Printf("[Client] registry refresh failed while waiting: %v", err)
+		}
+	}
 }
 
 // refreshRegistry актуализирует реестр из bootstrap-узлов. Вызывается
@@ -201,7 +226,8 @@ func (c *TRNClient) BuildRoute() ([]uint32, error) {
 	entries := c.registry.GetNodes("entry", "")
 	mids := c.registry.GetNodes("mid", "")
 	if len(entries) == 0 || len(mids) == 0 {
-		return nil, fmt.Errorf("not enough nodes: entries=%d mids=%d (need at least 1 entry and 1 mid)", len(entries), len(mids))
+		return nil, fmt.Errorf("not enough nodes: entries=%d mids=%d (need at least 1 entry and 1 mid; "+
+			"проверьте, что все узлы запущены и им прошло ~20 секунд — роли распределяются автоматически)", len(entries), len(mids))
 	}
 	exit, ok := c.registry.GetNode(c.selectedExit)
 	if !ok {
@@ -429,6 +455,8 @@ func (c *TRNClient) sendWithSession(data []byte) error {
 		if err := c.refreshRegistry(); err != nil {
 			log.Printf("[Client] registry refresh failed (using cached): %v", err)
 		}
+		// Роли могли перераспределяться (узел перезапускался) — дождёмся
+		c.waitRolesReady(20 * time.Second)
 		// Выбранный exit мог умереть/перезапуститься — перепроверяем
 		if err := c.ensureExit(); err != nil {
 			return err
