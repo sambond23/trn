@@ -1,5 +1,7 @@
 # TRN — Trusted Relay Network
 
+> Полная инструкция по запуску (три узла на одной машине, одиночные
+> узлы на серверах, клиент, troubleshooting) — в [QUICKSTART.md](QUICKSTART.md).
 
 TRN — Trusted Relay Network
 Децентрализованная сеть приватности нового поколения
@@ -137,7 +139,9 @@ go build -o bin/trn-client cmd/client/main.go
 
 Конфиг узла (configs/node.yaml)
 yaml
-seed_domain: "seed.trn.local"  # DNS seed: A/AAAA-записи = адреса узлов сети
+seed_domain: "seed.trn.local"  # DNS seed: A/AAAA-записи = адреса узлов сети;
+                               # либо список "host:port" через запятую
+                               # (локальная разработка без DNS)
 seed_port: 50051               # gRPC-порт seed-узлов (опционально)
 
 # Дальше — всё опционально:

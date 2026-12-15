@@ -60,6 +60,47 @@ func TestSeedResolver(t *testing.T) {
 	}
 }
 
+// TestDirectSeedAddresses проверяет seed в виде списка "host:port"
+// (локальная разработка без DNS).
+func TestDirectSeedAddresses(t *testing.T) {
+	internal.ResetSeedResolver()
+
+	// Список адресов
+	addrs, err := internal.ResolveSeedAddrs("10.0.0.1:50051, 10.0.0.2:50052", 50051)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(addrs) != 2 || addrs[0] != "10.0.0.1:50051" || addrs[1] != "10.0.0.2:50052" {
+		t.Fatalf("unexpected addresses: %v", addrs)
+	}
+
+	// Дубликаты схлопываются
+	addrs, err = internal.ResolveSeedAddrs("10.0.0.1:50051,10.0.0.1:50051", 50051)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(addrs) != 1 {
+		t.Fatalf("duplicates not collapsed: %v", addrs)
+	}
+
+	// Неверный формат
+	if _, err := internal.ResolveSeedAddrs("10.0.0.1:notaport", 50051); err == nil {
+		t.Fatal("invalid port accepted")
+	}
+	if _, err := internal.ResolveSeedAddrs(",,", 50051); err == nil {
+		t.Fatal("empty address list accepted")
+	}
+
+	// Голый IP без порта резолвится как "адрес" и получает seed_port
+	addrs, err = internal.ResolveSeedAddrs("10.0.0.9", 5099)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(addrs) != 1 {
+		t.Fatalf("expected 1 address, got %v", addrs)
+	}
+}
+
 var errStub = stubError("stub")
 
 type stubError string
