@@ -31,7 +31,8 @@ const (
 type TRNClient struct {
 	registry         *Registry
 	pins             *PinStore
-	bootNodes        []string
+	bootNodes        []string // якоря реестра (собираются в Connect)
+	bootstrapPort    int
 	seedDomain       string // внешние seed-узлы (дополнительные якоря)
 	seedPort         int
 	exitCountry      string // желаемая страна exit-узла (для повторного выбора)
@@ -54,19 +55,15 @@ type TRNClient struct {
 const responseGrace = 20 * time.Second
 
 func NewTRNClient(cfg *Config) *TRNClient {
-	bootNodes := cfg.BootNodes
-	if len(bootNodes) == 0 {
-		// Zero-config: якорем служит встречный порт этой машины
-		bootNodes = []string{net.JoinHostPort("127.0.0.1", strconv.Itoa(cfg.BootstrapPort))}
-	}
 	c := &TRNClient{
-		registry:    NewRegistry(),
-		pins:        NewPinStore(),
-		bootNodes:   bootNodes,
-		seedDomain:  cfg.SeedDomain,
-		seedPort:    cfg.SeedPort,
-		exitCountry: cfg.ExitCountry,
-		pktCh:       make(chan *Packet, 64),
+		registry:      NewRegistry(),
+		pins:          NewPinStore(),
+		bootNodes:     cfg.BootNodes, // явные якоря (могут быть пустыми)
+		bootstrapPort: cfg.BootstrapPort,
+		seedDomain:    cfg.SeedDomain,
+		seedPort:      cfg.SeedPort,
+		exitCountry:   cfg.ExitCountry,
+		pktCh:         make(chan *Packet, 64),
 	}
 	// Адреса на встречном (bootstrap) порту — TOFU: его владелец выборный
 	c.pins.SetBootstrapPort(cfg.BootstrapPort)
@@ -94,28 +91,27 @@ func (c *TRNClient) Connect() error {
 	c.udpConn = conn
 	go c.recvLoop()
 
-	if len(c.bootNodes) == 0 && c.seedDomain == "" {
-		return errors.New("no anchors: configure boot_nodes or seed_domain")
-	}
-	// Внешние seed-узлы — дополнительные якоря (для сети на других машинах)
+	// Список якорей по приоритету: явная настройка (boot_nodes) →
+	// встроенные домены (аналог fallback directories из Tor) →
+	// встречный порт этой машины → пользовательский seed_domain.
+	anchors := append([]string{}, c.bootNodes...)
+	anchors = append(anchors, defaultSeedDomains...)
+	local := net.JoinHostPort("127.0.0.1", strconv.Itoa(c.bootstrapPort))
+	anchors = append(anchors, local)
 	if c.seedDomain != "" {
-		if addrs, err := ResolveSeedAddrs(c.seedDomain, c.seedPort); err != nil {
-			log.Printf("[Client] seed resolve %q failed: %v", c.seedDomain, err)
-		} else {
-			for _, a := range addrs {
-				dup := false
-				for _, b := range c.bootNodes {
-					if a == b {
-						dup = true
-						break
-					}
-				}
-				if !dup {
-					c.bootNodes = append(c.bootNodes, a)
-				}
-			}
-		}
+		anchors = append(anchors, resolveSeedDomains([]string{c.seedDomain}, c.seedPort)...)
 	}
+	seen := make(map[string]struct{}, len(anchors))
+	deduped := anchors[:0]
+	for _, a := range anchors {
+		if _, dup := seen[a]; dup {
+			continue
+		}
+		seen[a] = struct{}{}
+		deduped = append(deduped, a)
+	}
+	c.bootNodes = deduped
+
 	if err := c.refreshRegistry(); err != nil {
 		return err
 	}

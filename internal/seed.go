@@ -3,10 +3,40 @@ package internal
 import (
 	"errors"
 	"fmt"
+	"log"
 	"net"
 	"strconv"
 	"strings"
 )
+
+// defaultSeedDomains — встроенные seed-домены, аналог "fallback directories"
+// из Tor: знание о сети, вкомпилированное в бинарник, чтобы запуск работал
+// без какой-либо настройки пользователем.
+//
+// Список пуст: публичной сети TRN пока нет. Когда появится публичная
+// seed-зона (стабильный домен с A-записями серверов), достаточно добавить
+// её домен сюда — и все будущие бинарники TRN будут находиться в сети
+// автоматически. Порядок поиска: seed_domain из конфига (приоритет) →
+// встроенные домены → встречный порт своей машины.
+var defaultSeedDomains = []string{}
+
+// resolveSeedDomains резолвит список seed-строк (домен или "host:port")
+// в gRPC-адреса; ошибки резолва логируются и пропускаются.
+func resolveSeedDomains(seeds []string, port int) []string {
+	var out []string
+	for _, s := range seeds {
+		if s == "" {
+			continue
+		}
+		addrs, err := ResolveSeedAddrs(s, port)
+		if err != nil {
+			log.Printf("[Seed] resolve %q failed: %v", s, err)
+			continue
+		}
+		out = append(out, addrs...)
+	}
+	return out
+}
 
 // SeedResolver — источник gRPC-адресов seed-узлов сети.
 type SeedResolver interface {

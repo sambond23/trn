@@ -947,22 +947,20 @@ func (n *UniversalNode) joinLoop() {
 func (n *UniversalNode) joinOnce() {
 	joined := n.hasOtherActiveNodes()
 
-	// 1) Внешние seed-узлы: явная настройка имеет приоритет над
-	// локальным рендезвусом (seed-зона может указывать на другую сеть)
+	// 1) Seed: явная настройка (приоритет — seed-зона может указывать
+	// на другую сеть), затем встроенные домены (аналог fallback
+	// directories из Tor)
+	seeds := []string{}
 	if n.seedDomain != "" {
-		if !joined || time.Since(n.lastSeedResolve) > 5*time.Minute {
-			addrs, err := ResolveSeedAddrs(n.seedDomain, n.seedPort)
-			if err != nil {
-				log.Printf("[Node %d] seed resolve %q failed: %v", n.nodeID, n.seedDomain, err)
-				n.lastSeedResolve = time.Now()
-			} else {
-				n.lastSeedResolve = time.Now()
-				for _, addr := range addrs {
-					if n.tryJoinPeer(addr) {
-						log.Printf("[Node %d] joined network via seed %s", n.nodeID, addr)
-						return
-					}
-				}
+		seeds = append(seeds, n.seedDomain)
+	}
+	seeds = append(seeds, defaultSeedDomains...)
+	if len(seeds) > 0 && (!joined || time.Since(n.lastSeedResolve) > 5*time.Minute) {
+		n.lastSeedResolve = time.Now()
+		for _, addr := range resolveSeedDomains(seeds, n.seedPort) {
+			if n.tryJoinPeer(addr) {
+				log.Printf("[Node %d] joined network via seed %s", n.nodeID, addr)
+				return
 			}
 		}
 	}
