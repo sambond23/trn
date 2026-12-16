@@ -680,6 +680,7 @@ type UniversalNode struct {
 	city            string
 	pins            *PinStore
 	keyRotation     time.Duration
+	bridge          *Bridge // WebSocket-мост для браузеров (localhost)
 }
 
 func NewUniversalNode(cfg *Config) *UniversalNode {
@@ -786,6 +787,12 @@ func NewUniversalNode(cfg *Config) *UniversalNode {
 		keyRotation:   cfg.keyRotation,
 	}
 	node.discovery = NewDiscovery(node.nodeID, node.dataAddr, node.grpcAddr, node.registry, identity, pins)
+	node.bridge = NewBridge(*cfg.BridgePort, cfg.BridgeToken, cfg.ExitCountry, cfg, func() map[string]any {
+		node.mu.RLock()
+		role := node.currentRole
+		node.mu.RUnlock()
+		return map[string]any{"node_id": node.nodeID, "role": string(role)}
+	})
 	directory.RegisterDirectoryServer(grpcSrv, node)
 	log.Printf("[Node %d] listening: grpc=%s data=%s (host=%s, bootstrap port=%d, quorum=%d nodes)",
 		node.nodeID, node.grpcAddr, node.dataAddr, publicHost, node.bootstrapPort, node.minNodes)
@@ -799,6 +806,7 @@ func (n *UniversalNode) Start() error {
 
 	go n.grpcServer.Serve(n.grpcLis)
 	go n.dataLoop()
+	go n.bridge.Start()
 	// Встречный порт занимаем синхронно до joinLoop: если сети на машине
 	// нет, этот узел — основатель и не должен "вступать" через сам себя.
 	n.tryBindBootstrap()
@@ -939,36 +947,31 @@ func (n *UniversalNode) joinLoop() {
 func (n *UniversalNode) joinOnce() {
 	joined := n.hasOtherActiveNodes()
 
-	// 1) Встречный порт на своей машине
+	// 1) Внешние seed-узлы: явная настройка имеет приоритет над
+	// локальным рендезвусом (seed-зона может указывать на другую сеть)
+	if n.seedDomain != "" {
+		if !joined || time.Since(n.lastSeedResolve) > 5*time.Minute {
+			addrs, err := ResolveSeedAddrs(n.seedDomain, n.seedPort)
+			if err != nil {
+				log.Printf("[Node %d] seed resolve %q failed: %v", n.nodeID, n.seedDomain, err)
+				n.lastSeedResolve = time.Now()
+			} else {
+				n.lastSeedResolve = time.Now()
+				for _, addr := range addrs {
+					if n.tryJoinPeer(addr) {
+						log.Printf("[Node %d] joined network via seed %s", n.nodeID, addr)
+						return
+					}
+				}
+			}
+		}
+	}
+
+	// 2) Встречный порт на своей машине
 	if !joined && !n.holdsBootstrap.Load() {
 		addr := net.JoinHostPort("127.0.0.1", strconv.Itoa(n.bootstrapPort))
 		if n.tryJoinPeer(addr) {
 			log.Printf("[Node %d] joined network via local bootstrap %s", n.nodeID, addr)
-			return
-		}
-	}
-
-	// 2) Внешние seed-узлы (если настроены)
-	if n.seedDomain == "" {
-		return
-	}
-	if joined && time.Since(n.lastSeedResolve) < 5*time.Minute {
-		return
-	}
-	if !joined && !n.lastSeedResolve.IsZero() && time.Since(n.lastSeedResolve) < 5*time.Minute {
-		return
-	}
-	addrs, err := ResolveSeedAddrs(n.seedDomain, n.seedPort)
-	if err != nil {
-		log.Printf("[Node %d] seed resolve %q failed: %v", n.nodeID, n.seedDomain, err)
-		n.lastSeedResolve = time.Now()
-		return
-	}
-	n.lastSeedResolve = time.Now()
-	for _, addr := range addrs {
-		if n.tryJoinPeer(addr) {
-			log.Printf("[Node %d] joined network via seed %s", n.nodeID, addr)
-			return
 		}
 	}
 }

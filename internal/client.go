@@ -11,6 +11,7 @@ import (
 	"net"
 	"os"
 	"strconv"
+	"sync"
 	"sync/atomic"
 	"time"
 	"trn/proto/directory"
@@ -31,6 +32,8 @@ type TRNClient struct {
 	registry         *Registry
 	pins             *PinStore
 	bootNodes        []string
+	seedDomain       string // внешние seed-узлы (дополнительные якоря)
+	seedPort         int
 	exitCountry      string // желаемая страна exit-узла (для повторного выбора)
 	selectedExit     uint32
 	session          *Session
@@ -40,6 +43,9 @@ type TRNClient struct {
 	lastSendTime     time.Time
 	lastResponseTime time.Time
 	respCount        atomic.Int64
+
+	respMu     sync.Mutex
+	onResponse func([]byte) // колбэк ответа (устанавливает мост; иначе печать в лог)
 }
 
 // responseGrace — если после отправки дольше этого времени не пришёл
@@ -57,6 +63,8 @@ func NewTRNClient(cfg *Config) *TRNClient {
 		registry:    NewRegistry(),
 		pins:        NewPinStore(),
 		bootNodes:   bootNodes,
+		seedDomain:  cfg.SeedDomain,
+		seedPort:    cfg.SeedPort,
 		exitCountry: cfg.ExitCountry,
 		pktCh:       make(chan *Packet, 64),
 	}
@@ -66,6 +74,14 @@ func NewTRNClient(cfg *Config) *TRNClient {
 		log.Printf("[Client] warning: TLS transport supported only between nodes; client uses UDP")
 	}
 	return c
+}
+
+// SetResponseCallback устанавливает обработчик ответов сети (используется
+// WebSocket-мостом). Без него ответы печатаются в лог.
+func (c *TRNClient) SetResponseCallback(fn func([]byte)) {
+	c.respMu.Lock()
+	defer c.respMu.Unlock()
+	c.onResponse = fn
 }
 
 // Connect открывает локальный UDP-сокет (на него приходят ACK и ответы)
@@ -78,8 +94,27 @@ func (c *TRNClient) Connect() error {
 	c.udpConn = conn
 	go c.recvLoop()
 
-	if len(c.bootNodes) == 0 {
-		return errors.New("no boot nodes configured (boot_nodes)")
+	if len(c.bootNodes) == 0 && c.seedDomain == "" {
+		return errors.New("no anchors: configure boot_nodes or seed_domain")
+	}
+	// Внешние seed-узлы — дополнительные якоря (для сети на других машинах)
+	if c.seedDomain != "" {
+		if addrs, err := ResolveSeedAddrs(c.seedDomain, c.seedPort); err != nil {
+			log.Printf("[Client] seed resolve %q failed: %v", c.seedDomain, err)
+		} else {
+			for _, a := range addrs {
+				dup := false
+				for _, b := range c.bootNodes {
+					if a == b {
+						dup = true
+						break
+					}
+				}
+				if !dup {
+					c.bootNodes = append(c.bootNodes, a)
+				}
+			}
+		}
 	}
 	if err := c.refreshRegistry(); err != nil {
 		return err
@@ -562,6 +597,13 @@ func (c *TRNClient) handleReturn(pkt *Packet) {
 	plain, err := DecryptLayer(key, pkt.Payload)
 	if err != nil {
 		log.Printf("[Client] failed to decrypt response: %v", err)
+		return
+	}
+	c.respMu.Lock()
+	cb := c.onResponse
+	c.respMu.Unlock()
+	if cb != nil {
+		cb(plain) // мост разберётся с доставкой в браузер
 		return
 	}
 	fmt.Printf("[TRN] response (%d bytes): %s\n", len(plain), string(plain))

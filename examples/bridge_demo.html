@@ -1,0 +1,97 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<title>TRN Bridge Demo</title>
+<style>
+  body { font-family: Consolas, monospace; background: #1e1e1e; color: #ddd; margin: 24px; }
+  h2 { color: #4fc3f7; }
+  input, button { font: inherit; padding: 6px 10px; margin: 4px 0; background: #2d2d2d; color: #eee; border: 1px solid #555; }
+  button { cursor: pointer; }
+  button:hover { background: #3d3d3d; }
+  #msg { width: 420px; }
+  #log { width: 640px; height: 320px; background: #111; color: #9f9; border: 1px solid #555; padding: 8px; white-space: pre-wrap; overflow-y: auto; }
+  .row { margin: 8px 0; }
+  .err { color: #f77; }
+  .ok { color: #7f7; }
+</style>
+</head>
+<body>
+<h2>TRN Bridge Demo</h2>
+<p>Демонстрация работы браузера с сетью TRN через локальный WebSocket-мост
+(запускается вместе с <code>trn.exe</code> на <code>ws://127.0.0.1:8765</code>).</p>
+
+<div class="row">
+  <input id="url" value="ws://127.0.0.1:8765" size="34">
+  <input id="token" placeholder="token (если задан в конфиге)" size="24">
+  <button id="btnConnect">Подключиться</button>
+  <button id="btnStatus" disabled>Статус</button>
+</div>
+
+<div class="row">
+  <input id="msg" placeholder="сообщение через сеть TRN..." size="60" disabled>
+  <button id="btnSend" disabled>Отправить</button>
+</div>
+
+<div id="log"></div>
+
+<script>
+let ws = null;
+const $ = (id) => document.getElementById(id);
+const logEl = $("log");
+
+function log(text, cls) {
+  const line = document.createElement("div");
+  if (cls) line.className = cls;
+  line.textContent = new Date().toLocaleTimeString() + "  " + text;
+  logEl.appendChild(line);
+  logEl.scrollTop = logEl.scrollHeight;
+}
+
+function setConnectedUI(connected) {
+  $("btnConnect").disabled = connected;
+  $("btnConnect").textContent = connected ? "Подключено" : "Подключиться";
+  $("btnStatus").disabled = !connected;
+  $("msg").disabled = !connected;
+  $("btnSend").disabled = !connected;
+}
+
+function connect() {
+  let url = $("url").value.trim();
+  const token = $("token").value.trim();
+  if (token) url += (url.includes("?") ? "&" : "?") + "token=" + encodeURIComponent(token);
+  log("подключение к " + url + " ...");
+  ws = new WebSocket(url);
+
+  ws.onopen = () => { log("WebSocket открыт", "ok"); setConnectedUI(true); };
+  ws.onclose = () => { log("WebSocket закрыт", "err"); setConnectedUI(false); ws = null; };
+  ws.onerror = () => log("ошибка WebSocket (проверьте, что trn.exe запущен)", "err");
+
+  ws.onmessage = (ev) => {
+    let m;
+    try { m = JSON.parse(ev.data); } catch { log("< " + ev.data); return; }
+    switch (m.type) {
+      case "ready":    log(m.ready ? "сеть TRN готова" : "мост готов, сеть TRN ещё подключается...", "ok"); break;
+      case "sent":     log("-> отправлено в сеть: " + m.message, "ok"); break;
+      case "response": log("<== ОТВЕТ ИЗ СЕТИ: " + m.message, "ok"); break;
+      case "status":   log("status: ready=" + m.ready + " node_id=" + (m.node_id ?? "?") + " role=" + (m.role ?? "?")); break;
+      case "error":    log("ОШИБКА: " + m.error, "err"); break;
+      default:         log("< " + JSON.stringify(m));
+    }
+  };
+}
+
+function send() {
+  const text = $("msg").value;
+  if (!text || !ws || ws.readyState !== WebSocket.OPEN) return;
+  ws.send(JSON.stringify({ type: "send", message: text }));
+  $("msg").value = "";
+}
+
+$("btnConnect").onclick = connect;
+$("btnSend").onclick = send;
+$("btnStatus").onclick = () => ws && ws.send(JSON.stringify({ type: "status" }));
+$("msg").onkeydown = (e) => { if (e.key === "Enter") send(); };
+</script>
+</body>
+</html>

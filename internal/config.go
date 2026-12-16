@@ -17,6 +17,8 @@ type Config struct {
 	BootstrapPort int     `yaml:"bootstrap_port"` // встречный порт сети на машине (деф. 50051)
 	SeedDomain    string  `yaml:"seed_domain"`    // внешние seed-узлы: домен или список "host:port"
 	SeedPort      int     `yaml:"seed_port"`      // gRPC-порт seed-узлов (деф. 50051)
+	BridgePort    *int    `yaml:"bridge_port"`    // WebSocket-мост для браузеров на 127.0.0.1 (деф. 8765; 0 — выключить)
+	BridgeToken   string  `yaml:"bridge_token"`   // токен доступа к мосту (пусто = без токена)
 	Transport     string  `yaml:"transport"`      // "udp" или "tls" (между узлами)
 	CertFile      string  `yaml:"cert_file"`      // фиксированный TLS-сертификат (опционально)
 	KeyFile       string  `yaml:"key_file"`
@@ -39,6 +41,7 @@ const (
 	minKeyRotation       = time.Minute
 	DefaultSeedPort      = 50051
 	DefaultBootstrapPort = 50051
+	DefaultBridgePort    = 8765
 )
 
 // LoadConfig загружает конфиг из файла; путь "" — только значения
@@ -65,6 +68,13 @@ func LoadConfig(path string) (*Config, error) {
 	}
 	if cfg.BootstrapPort <= 0 {
 		cfg.BootstrapPort = DefaultBootstrapPort
+	}
+	if cfg.BridgePort == nil {
+		p := DefaultBridgePort
+		cfg.BridgePort = &p
+	}
+	if *cfg.BridgePort < 0 {
+		*cfg.BridgePort = 0
 	}
 	if cfg.KeyRotation != "" {
 		d, err := time.ParseDuration(cfg.KeyRotation)
