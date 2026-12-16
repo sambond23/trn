@@ -10,6 +10,7 @@ import (
 	"math/rand"
 	"net"
 	"os"
+	"strconv"
 	"sync/atomic"
 	"time"
 	"trn/proto/directory"
@@ -47,10 +48,15 @@ type TRNClient struct {
 const responseGrace = 20 * time.Second
 
 func NewTRNClient(cfg *Config) *TRNClient {
+	bootNodes := cfg.BootNodes
+	if len(bootNodes) == 0 {
+		// Zero-config: якорем служит встречный порт этой машины
+		bootNodes = []string{net.JoinHostPort("127.0.0.1", strconv.Itoa(cfg.BootstrapPort))}
+	}
 	c := &TRNClient{
 		registry:    NewRegistry(),
 		pins:        NewPinStore(),
-		bootNodes:   cfg.BootNodes,
+		bootNodes:   bootNodes,
 		exitCountry: cfg.ExitCountry,
 		pktCh:       make(chan *Packet, 64),
 	}

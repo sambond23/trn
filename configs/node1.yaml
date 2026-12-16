@@ -1,8 +1,0 @@
-﻿# Узел 2 — идентичен configs/node.yaml (порты автоматические, конфликтов нет).
-# Можно запускать этим же файлом, что и первый узел:
-#   trn-node.exe --config=configs\node.yaml   (в каждом из трёх окон)
-min_nodes: 3
-bootstrap_port: 50051
-exit_addr: ""
-country: "US"
-city: "NY"

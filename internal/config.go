@@ -15,7 +15,6 @@ type Config struct {
 	GrpcListen    string  `yaml:"grpc_listen"`    // фиксированный bind для gRPC; пусто = свободный порт от ОС
 	PublicAddr    string  `yaml:"public_addr"`    // хост для анонса в реестре; пусто = IP этой машины
 	BootstrapPort int     `yaml:"bootstrap_port"` // встречный порт сети на машине (деф. 50051)
-	MinNodes      int     `yaml:"min_nodes"`      // минимум узлов для назначения ролей (деф. 3; 1 = одиночный режим)
 	SeedDomain    string  `yaml:"seed_domain"`    // внешние seed-узлы: домен или список "host:port"
 	SeedPort      int     `yaml:"seed_port"`      // gRPC-порт seed-узлов (деф. 50051)
 	Transport     string  `yaml:"transport"`      // "udp" или "tls" (между узлами)
@@ -40,17 +39,20 @@ const (
 	minKeyRotation       = time.Minute
 	DefaultSeedPort      = 50051
 	DefaultBootstrapPort = 50051
-	DefaultMinNodes      = 3
 )
 
+// LoadConfig загружает конфиг из файла; путь "" — только значения
+// по умолчанию (zero-config запуск).
 func LoadConfig(path string) (*Config, error) {
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return nil, err
-	}
 	var cfg Config
-	if err := yaml.Unmarshal(data, &cfg); err != nil {
-		return nil, err
+	if path != "" {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return nil, err
+		}
+		if err := yaml.Unmarshal(data, &cfg); err != nil {
+			return nil, err
+		}
 	}
 	if cfg.Transport == "" {
 		cfg.Transport = "udp"
@@ -63,12 +65,6 @@ func LoadConfig(path string) (*Config, error) {
 	}
 	if cfg.BootstrapPort <= 0 {
 		cfg.BootstrapPort = DefaultBootstrapPort
-	}
-	if cfg.MinNodes == 0 {
-		cfg.MinNodes = DefaultMinNodes
-	}
-	if cfg.MinNodes < 0 {
-		cfg.MinNodes = 1
 	}
 	if cfg.KeyRotation != "" {
 		d, err := time.ParseDuration(cfg.KeyRotation)

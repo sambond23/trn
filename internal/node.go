@@ -28,6 +28,11 @@ const (
 	RoleIdle  NodeRole = "idle"
 )
 
+// minNodesForRoles — захардкоженный кворум: маршруту нужны три разных
+// узла (entry/mid/exit), поэтому роли назначаются только когда в сети
+// не меньше трёх активных узлов. Меньше — узел ждёт подключения новых.
+const minNodesForRoles = 3
+
 // ---------- Module interface ----------
 
 // Module — обработчик трафика роли. Узел — это и сервер (слушает
@@ -767,7 +772,7 @@ func NewUniversalNode(cfg *Config) *UniversalNode {
 		dataAddr:      dataAddr,
 		publicHost:    publicHost,
 		bootstrapPort: cfg.BootstrapPort,
-		minNodes:      cfg.MinNodes,
+		minNodes:      minNodesForRoles,
 		seedDomain:    cfg.SeedDomain,
 		seedPort:      cfg.SeedPort,
 		pulledFrom:    make(map[string]bool),
@@ -782,7 +787,7 @@ func NewUniversalNode(cfg *Config) *UniversalNode {
 	}
 	node.discovery = NewDiscovery(node.nodeID, node.dataAddr, node.grpcAddr, node.registry, identity, pins)
 	directory.RegisterDirectoryServer(grpcSrv, node)
-	log.Printf("[Node %d] listening: grpc=%s data=%s (host=%s, bootstrap port=%d, min_nodes=%d)",
+	log.Printf("[Node %d] listening: grpc=%s data=%s (host=%s, bootstrap port=%d, quorum=%d nodes)",
 		node.nodeID, node.grpcAddr, node.dataAddr, publicHost, node.bootstrapPort, node.minNodes)
 	return node
 }
