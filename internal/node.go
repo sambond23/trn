@@ -9,7 +9,9 @@ import (
 	"log"
 	"net"
 	"sort"
+	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 	"trn/proto/directory"
 
@@ -27,15 +29,18 @@ const (
 )
 
 // ---------- Module interface ----------
+
+// Module — обработчик трафика роли. Узел — это и сервер (слушает
+// соединения и диспетчеризует пакеты активному модулю), и клиент
+// (сам подключается к пирам: вступление, анонсы, gossip).
 type Module interface {
-	Start(addr string) error
-	Stop()
+	Role() NodeRole
 	HandlePacket(data []byte, clientAddr net.Addr) error
 }
 
 // ---------- AddrMap ----------
 
-// AddrMap — потокобезопасное соответствие ID узла -> UDP адрес.
+// AddrMap — потокобезопасное соответствие ID узла -> адрес трафика.
 type AddrMap struct {
 	mu sync.RWMutex
 	m  map[uint32]string
@@ -66,11 +71,12 @@ func (a *AddrMap) SetAll(nodes []*NodeInfo) {
 	}
 }
 
-// ---------- baseModule ----------
+// ---------- moduleCore ----------
 
-// baseModule — общая реализация приёма пакетов (UDP/TLS) и пересылки
-// для всех ролей. Отдельная роль добавляет только логику обработки.
-type baseModule struct {
+// moduleCore — общая логика обработки пакетов для всех ролей:
+// handshake, обратная маршрутизация, пересылка. Приём соединений
+// принадлежит узлу (единый слушатель), модуль — только обработчик.
+type moduleCore struct {
 	role      NodeRole
 	nodeID    uint32
 	identity  *NodeIdentity
@@ -78,115 +84,13 @@ type baseModule struct {
 	addrMap   *AddrMap
 	pins      *PinStore
 	transport string
-	certFile  string
-	keyFile   string
-	conn      net.Conn
-	listener  net.Listener
-	handler   func(pkt *Packet, src net.Addr) error
 }
 
-func (b *baseModule) start(addr string) error {
-	if b.transport == "tls" {
-		// Сертификат: из конфигурации или идентичность узла
-		// (самоподписанный, с персистентным отпечатком).
-		var cert tls.Certificate
-		var err error
-		if b.certFile != "" && b.keyFile != "" {
-			cert, err = tls.LoadX509KeyPair(b.certFile, b.keyFile)
-		} else {
-			if b.identity == nil {
-				return errors.New("tls transport requires node identity certificate")
-			}
-			cert, _ = b.identity.CertInfo()
-			if cert.Leaf == nil {
-				return errors.New("node identity has no TLS certificate")
-			}
-		}
-		config := &tls.Config{Certificates: []tls.Certificate{cert}}
-		listener, err := tls.Listen("tcp", addr, config)
-		if err != nil {
-			return err
-		}
-		b.listener = listener
-		go b.acceptTLS()
-		return nil
-	}
-	udpAddr, err := net.ResolveUDPAddr("udp", addr)
-	if err != nil {
-		return err
-	}
-	conn, err := net.ListenUDP("udp", udpAddr)
-	if err != nil {
-		return err
-	}
-	b.conn = conn
-	go b.listenUDP()
-	return nil
-}
-
-func (b *baseModule) stop() {
-	if b.conn != nil {
-		b.conn.Close()
-	}
-	if b.listener != nil {
-		b.listener.Close()
-	}
-}
-
-func (b *baseModule) listenUDP() {
-	buf := make([]byte, 65536)
-	for {
-		n, addr, err := b.conn.(*net.UDPConn).ReadFromUDP(buf)
-		if err != nil {
-			return
-		}
-		data := make([]byte, n)
-		copy(data, buf[:n])
-		pkt, err := UnmarshalPacket(data)
-		if err != nil {
-			log.Printf("[%s] bad packet from %s: %v", b.role, addr, err)
-			continue
-		}
-		go func() {
-			if err := b.handler(pkt, addr); err != nil {
-				log.Printf("[%s] packet error: %v", b.role, err)
-			}
-		}()
-	}
-}
-
-func (b *baseModule) acceptTLS() {
-	for {
-		conn, err := b.listener.Accept()
-		if err != nil {
-			return
-		}
-		go b.handleTLS(conn)
-	}
-}
-
-func (b *baseModule) handleTLS(conn net.Conn) {
-	defer conn.Close()
-	buf := make([]byte, 65536)
-	for {
-		n, err := conn.Read(buf)
-		if err != nil {
-			return
-		}
-		pkt, err := UnmarshalPacket(buf[:n])
-		if err != nil {
-			log.Printf("[%s] bad packet from %s: %v", b.role, conn.RemoteAddr(), err)
-			continue
-		}
-		if err := b.handler(pkt, conn.RemoteAddr()); err != nil {
-			log.Printf("[%s] packet error: %v", b.role, err)
-		}
-	}
-}
+func (b *moduleCore) Role() NodeRole { return b.role }
 
 // dialAndWrite отправляет данные на адрес с учётом настроенного транспорта.
 // TLS-соединения проверяют отпечаток сертификата узла по PinStore.
-func (b *baseModule) dialAndWrite(addr string, data []byte) error {
+func (b *moduleCore) dialAndWrite(addr string, data []byte) error {
 	var conn net.Conn
 	var err error
 	if b.transport == "tls" {
@@ -205,7 +109,7 @@ func (b *baseModule) dialAndWrite(addr string, data []byte) error {
 // processInit проверяет HandshakeInit, генерирует сессионный ключ своего
 // хопа, сохраняет сессию и добавляет свой ключ-бандл в init.
 // Пакетный HopIndex должен совпадать с позицией узла в маршруте.
-func (b *baseModule) processInit(pkt *Packet, init *HandshakeInit) (*HandshakeInit, error) {
+func (b *moduleCore) processInit(pkt *Packet, init *HandshakeInit) (*HandshakeInit, error) {
 	pos := RoutePosition(init.RouteVector, b.nodeID)
 	if pos < 0 {
 		return nil, fmt.Errorf("[%s] node not in route", b.role)
@@ -244,9 +148,9 @@ func (b *baseModule) processInit(pkt *Packet, init *HandshakeInit) (*HandshakeIn
 }
 
 // handleBackward обрабатывает пакеты, идущие обратно к клиенту
-// (HandshakeAck или FragmentResponse): ретранслирует их по маршруту
-// назад, а на позиции 0 (Entry) доставляет клиенту.
-func (b *baseModule) handleBackward(pkt *Packet) error {
+// (HandshakeAck или ответ): ретранслирует их по маршруту назад,
+// а на позиции 0 (Entry) доставляет клиенту.
+func (b *moduleCore) handleBackward(pkt *Packet) error {
 	pos := int(pkt.HopIndex)
 	if pos == 0 {
 		sess, err := b.store.Get(pkt.SessionID)
@@ -264,7 +168,7 @@ func (b *baseModule) handleBackward(pkt *Packet) error {
 
 // forwardPacket пересылает пакет на позицию nextPos маршрута,
 // выставляя HopIndex = nextPos (позиция следующего держателя).
-func (b *baseModule) forwardPacket(nextPos int, pkt *Packet, payload []byte, flags Flags) error {
+func (b *moduleCore) forwardPacket(nextPos int, pkt *Packet, payload []byte, flags Flags) error {
 	nextID, ok := RouteID(pkt.RouteVector, nextPos)
 	if !ok {
 		return errors.New("no next hop")
@@ -344,13 +248,13 @@ func (rl *rateLimiter) allow(key string, now time.Time) bool {
 
 // ---------- EntryModule ----------
 type EntryModule struct {
-	baseModule
+	moduleCore
 	handshakeLimiter *rateLimiter
 }
 
-func NewEntryModule(store *SessionStore, addrMap *AddrMap, pins *PinStore, nodeID uint32, identity *NodeIdentity, transport, certFile, keyFile string) *EntryModule {
+func NewEntryModule(store *SessionStore, addrMap *AddrMap, pins *PinStore, nodeID uint32, identity *NodeIdentity, transport string) *EntryModule {
 	e := &EntryModule{
-		baseModule: baseModule{
+		moduleCore: moduleCore{
 			role:      RoleEntry,
 			nodeID:    nodeID,
 			identity:  identity,
@@ -358,28 +262,18 @@ func NewEntryModule(store *SessionStore, addrMap *AddrMap, pins *PinStore, nodeI
 			addrMap:   addrMap,
 			pins:      pins,
 			transport: transport,
-			certFile:  certFile,
-			keyFile:   keyFile,
 		},
 		// Не более 10 handshake-попыток в 10 секунд с одного источника
 		handshakeLimiter: newRateLimiter(10, 10*time.Second),
 	}
-	e.handler = e.processPkt
 	return e
 }
-
-func (e *EntryModule) Start(addr string) error { return e.start(addr) }
-func (e *EntryModule) Stop()                   { e.stop() }
 
 func (e *EntryModule) HandlePacket(data []byte, src net.Addr) error {
 	pkt, err := UnmarshalPacket(data)
 	if err != nil {
 		return err
 	}
-	return e.processPkt(pkt, src)
-}
-
-func (e *EntryModule) processPkt(pkt *Packet, src net.Addr) error {
 	log.Printf("[Entry] received packet from %s, flags=%d, sid=%d", src, pkt.Flags, pkt.SessionID)
 	switch {
 	case isHandshakeInit(pkt):
@@ -430,11 +324,11 @@ func (e *EntryModule) handleData(pkt *Packet) error {
 
 // ---------- MidModule ----------
 type MidModule struct {
-	baseModule
+	moduleCore
 }
 
-func NewMidModule(store *SessionStore, addrMap *AddrMap, pins *PinStore, nodeID uint32, identity *NodeIdentity, transport, certFile, keyFile string) *MidModule {
-	m := &MidModule{baseModule: baseModule{
+func NewMidModule(store *SessionStore, addrMap *AddrMap, pins *PinStore, nodeID uint32, identity *NodeIdentity, transport string) *MidModule {
+	return &MidModule{moduleCore: moduleCore{
 		role:      RoleMid,
 		nodeID:    nodeID,
 		identity:  identity,
@@ -442,25 +336,14 @@ func NewMidModule(store *SessionStore, addrMap *AddrMap, pins *PinStore, nodeID 
 		addrMap:   addrMap,
 		pins:      pins,
 		transport: transport,
-		certFile:  certFile,
-		keyFile:   keyFile,
 	}}
-	m.handler = m.processPkt
-	return m
 }
-
-func (m *MidModule) Start(addr string) error { return m.start(addr) }
-func (m *MidModule) Stop()                   { m.stop() }
 
 func (m *MidModule) HandlePacket(data []byte, src net.Addr) error {
 	pkt, err := UnmarshalPacket(data)
 	if err != nil {
 		return err
 	}
-	return m.processPkt(pkt, src)
-}
-
-func (m *MidModule) processPkt(pkt *Packet, src net.Addr) error {
 	log.Printf("[Mid] received packet from %s, flags=%d, sid=%d", src, pkt.Flags, pkt.SessionID)
 	switch {
 	case isHandshakeInit(pkt):
@@ -503,15 +386,15 @@ func (m *MidModule) handleData(pkt *Packet) error {
 
 // ---------- ExitModule ----------
 type ExitModule struct {
-	baseModule
+	moduleCore
 	targetAddr string
 	fragsMu    sync.Mutex
 	frags      map[uint32]map[byte]map[byte][]byte // sid -> группа -> индекс -> данные
 }
 
-func NewExitModule(store *SessionStore, addrMap *AddrMap, pins *PinStore, nodeID uint32, identity *NodeIdentity, targetAddr, transport, certFile, keyFile string) *ExitModule {
-	x := &ExitModule{
-		baseModule: baseModule{
+func NewExitModule(store *SessionStore, addrMap *AddrMap, pins *PinStore, nodeID uint32, identity *NodeIdentity, targetAddr, transport string) *ExitModule {
+	return &ExitModule{
+		moduleCore: moduleCore{
 			role:      RoleExit,
 			nodeID:    nodeID,
 			identity:  identity,
@@ -519,28 +402,17 @@ func NewExitModule(store *SessionStore, addrMap *AddrMap, pins *PinStore, nodeID
 			addrMap:   addrMap,
 			pins:      pins,
 			transport: transport,
-			certFile:  certFile,
-			keyFile:   keyFile,
 		},
 		targetAddr: targetAddr,
 		frags:      make(map[uint32]map[byte]map[byte][]byte),
 	}
-	x.handler = x.processPkt
-	return x
 }
-
-func (x *ExitModule) Start(addr string) error { return x.start(addr) }
-func (x *ExitModule) Stop()                   { x.stop() }
 
 func (x *ExitModule) HandlePacket(data []byte, src net.Addr) error {
 	pkt, err := UnmarshalPacket(data)
 	if err != nil {
 		return err
 	}
-	return x.processPkt(pkt, src)
-}
-
-func (x *ExitModule) processPkt(pkt *Packet, src net.Addr) error {
 	log.Printf("[Exit] received packet from %s, flags=%d, sid=%d", src, pkt.Flags, pkt.SessionID)
 	switch {
 	case isHandshakeInit(pkt):
@@ -756,37 +628,53 @@ func (b *Balancer) loop() {
 }
 
 // ---------- UniversalNode ----------
+//
+// Узел одновременно сервер и клиент:
+//   - сервер: слушает gRPC (реестр/gossip/регистрация), трафик роли
+//     и, если доступен, встречный bootstrap-порт сети;
+//   - клиент: сам подключается к существующим узлам — сначала к
+//     встречному порту на своей машине, затем к внешним seed-узлам.
+//
+// Порты трафика и gRPC выбираются ОС автоматически (конфиг опционален),
+// поэтому несколько узлов на одной машине не конфликтуют.
 type UniversalNode struct {
 	directory.UnimplementedDirectoryServer
-	mu           sync.RWMutex
-	currentRole  NodeRole
-	modules      map[NodeRole]Module
-	activeModule Module
-	sessionStore *SessionStore
-	nodeID       uint32
-	identity     *NodeIdentity
-	registry     *Registry
-	gossip       *Gossip
-	discovery    *Discovery
-	grpcServer   *grpc.Server
-	grpcAddr     string
-	udpPort      string
-	publicAddr   string          // адрес для анонса в реестре (может отличаться от bind)
-	grpcPublic   string          // gRPC-адрес для анонса в реестре
-	seedDomain   string          // домен seed-узлов сети
-	seedPort     int             // gRPC-порт seed-узлов
-	pulledFrom   map[string]bool // адреса, от которых уже загружен реестр
-	addrMap      *AddrMap
-	balancer     *Balancer
-	maxLoad      float64
-	transport    string
-	certFile     string
-	keyFile      string
-	initialRole  string
-	country      string
-	city         string
-	pins         *PinStore
-	keyRotation  time.Duration // период ротации ключей узла
+	mu              sync.RWMutex
+	currentRole     NodeRole
+	modules         map[NodeRole]Module
+	activeModule    Module
+	sessionStore    *SessionStore
+	nodeID          uint32
+	identity        *NodeIdentity
+	registry        *Registry
+	gossip          *Gossip
+	discovery       *Discovery
+	grpcServer      *grpc.Server
+	grpcLis         net.Listener // основной gRPC-слушатель
+	grpcAddr        string       // фактический публичный gRPC-адрес (host:port)
+	dataListen      string       // bind-адрес трафика (опционально фиксированный)
+	dataLis         net.Listener // TLS-слушатель трафика (transport=tls) или nil
+	dataConn        *net.UDPConn // UDP-слушатель трафика (transport=udp) или nil
+	dataAddr        string       // фактический публичный адрес трафика
+	publicHost      string       // хост для анонса в реестре
+	bootstrapPort   int          // встречный порт сети на машине
+	minNodes        int          // минимум активных узлов для назначения ролей
+	holdsBootstrap  atomic.Bool
+	bsMu            sync.Mutex
+	bootstrapLis    net.Listener
+	seedDomain      string // внешние seed-узлы сети
+	seedPort        int
+	lastSeedResolve time.Time
+	pulledFrom      map[string]bool // адреса, от которых уже загружен реестр
+	addrMap         *AddrMap
+	balancer        *Balancer
+	maxLoad         float64
+	transport       string
+	initialRole     string
+	country         string
+	city            string
+	pins            *PinStore
+	keyRotation     time.Duration
 }
 
 func NewUniversalNode(cfg *Config) *UniversalNode {
@@ -803,87 +691,126 @@ func NewUniversalNode(cfg *Config) *UniversalNode {
 	if err != nil {
 		log.Fatalf("[Node %d] identity generation failed: %v", cfg.NodeID, err)
 	}
-	// TLS-сертификат узла: из конфига или персистентный автосгенерированный.
-	// Отпечаток входит в подпись регистрации и пиннится-peers.
 	cert, err := LoadOrGenerateCert(cfg.NodeID, cfg.CertFile, cfg.KeyFile)
 	if err != nil {
 		log.Fatalf("[Node %d] TLS certificate failed: %v", cfg.NodeID, err)
 	}
 	identity.SetCert(cert)
 
+	// Слушатели: фиксированный адрес из конфига или свободный порт от ОС.
+	grpcListen := cfg.GrpcListen
+	if grpcListen == "" {
+		grpcListen = ":0"
+	}
+	grpcLis, err := net.Listen("tcp", grpcListen)
+	if err != nil {
+		log.Fatalf("[Node %d] gRPC listen %s: %v", cfg.NodeID, grpcListen, err)
+	}
+	dataListen := cfg.Listen
+	if dataListen == "" {
+		dataListen = ":0"
+	}
+	var dataConn *net.UDPConn
+	var dataLis net.Listener
+	if cfg.Transport == "tls" {
+		dataLis, err = tls.Listen("tcp", dataListen, &tls.Config{Certificates: []tls.Certificate{cert}})
+		if err != nil {
+			log.Fatalf("[Node %d] data listen %s: %v", cfg.NodeID, dataListen, err)
+		}
+	} else {
+		udpAddr, err := net.ResolveUDPAddr("udp", dataListen)
+		if err != nil {
+			log.Fatalf("[Node %d] data resolve %s: %v", cfg.NodeID, dataListen, err)
+		}
+		dataConn, err = net.ListenUDP("udp", udpAddr)
+		if err != nil {
+			log.Fatalf("[Node %d] data listen %s: %v", cfg.NodeID, dataListen, err)
+		}
+	}
+
+	// Публичный хост: IP этой машины (или явный public_addr).
+	publicHost := advertisedHost(cfg.PublicAddr, cfg.Listen)
+	grpcAddr := net.JoinHostPort(publicHost, strconv.Itoa(addrPort(grpcLis.Addr().String())))
+	var dataPortNum int
+	if dataConn != nil {
+		dataPortNum = addrPort(dataConn.LocalAddr().String())
+	} else {
+		dataPortNum = addrPort(dataLis.Addr().String())
+	}
+	dataAddr := net.JoinHostPort(publicHost, strconv.Itoa(dataPortNum))
+
 	store := NewSessionStore()
 	reg := NewRegistry()
 	addrMap := NewAddrMap()
 	pins := NewPinStore()
+	pins.SetBootstrapPort(cfg.BootstrapPort)
 	reg.SetPinStore(pins)
 
-	entryMod := NewEntryModule(store, addrMap, pins, cfg.NodeID, identity, cfg.Transport, cfg.CertFile, cfg.KeyFile)
-	midMod := NewMidModule(store, addrMap, pins, cfg.NodeID, identity, cfg.Transport, cfg.CertFile, cfg.KeyFile)
-	exitMod := NewExitModule(store, addrMap, pins, cfg.NodeID, identity, cfg.ExitAddr, cfg.Transport, cfg.CertFile, cfg.KeyFile)
+	entryMod := NewEntryModule(store, addrMap, pins, cfg.NodeID, identity, cfg.Transport)
+	midMod := NewMidModule(store, addrMap, pins, cfg.NodeID, identity, cfg.Transport)
+	exitMod := NewExitModule(store, addrMap, pins, cfg.NodeID, identity, cfg.ExitAddr, cfg.Transport)
 
-	// gRPC с TLS: метаданные реестра шифруются, идентичность пинится
 	grpcSrv := grpc.NewServer(grpc.Creds(credentials.NewServerTLSFromCert(&cert)))
 	node := &UniversalNode{
-		currentRole:  RoleIdle,
-		modules:      map[NodeRole]Module{RoleEntry: entryMod, RoleMid: midMod, RoleExit: exitMod},
-		sessionStore: store,
-		nodeID:       cfg.NodeID,
-		identity:     identity,
-		registry:     reg,
-		grpcServer:   grpcSrv,
-		grpcAddr:     cfg.GrpcListen,
-		udpPort:      cfg.Listen,
-		publicAddr:   cfg.PublicAddr,
-		grpcPublic:   cfg.grpcPublicAddr,
-		seedDomain:   cfg.SeedDomain,
-		seedPort:     cfg.SeedPort,
-		pulledFrom:   make(map[string]bool),
-		addrMap:      addrMap,
-		maxLoad:      cfg.MaxLoad,
-		transport:    cfg.Transport,
-		certFile:     cfg.CertFile,
-		keyFile:      cfg.KeyFile,
-		initialRole:  cfg.InitialRole,
-		country:      cfg.Country,
-		city:         cfg.City,
-		pins:         pins,
-		keyRotation:  cfg.keyRotation,
+		currentRole:   RoleIdle,
+		modules:       map[NodeRole]Module{RoleEntry: entryMod, RoleMid: midMod, RoleExit: exitMod},
+		sessionStore:  store,
+		nodeID:        cfg.NodeID,
+		identity:      identity,
+		registry:      reg,
+		grpcServer:    grpcSrv,
+		grpcLis:       grpcLis,
+		grpcAddr:      grpcAddr,
+		dataListen:    dataListen,
+		dataLis:       dataLis,
+		dataConn:      dataConn,
+		dataAddr:      dataAddr,
+		publicHost:    publicHost,
+		bootstrapPort: cfg.BootstrapPort,
+		minNodes:      cfg.MinNodes,
+		seedDomain:    cfg.SeedDomain,
+		seedPort:      cfg.SeedPort,
+		pulledFrom:    make(map[string]bool),
+		addrMap:       addrMap,
+		maxLoad:       cfg.MaxLoad,
+		transport:     cfg.Transport,
+		initialRole:   cfg.InitialRole,
+		country:       cfg.Country,
+		city:          cfg.City,
+		pins:          pins,
+		keyRotation:   cfg.keyRotation,
 	}
-	node.discovery = NewDiscovery(node.nodeID, node.publicAddr, node.grpcPublic, node.registry, identity, pins)
+	node.discovery = NewDiscovery(node.nodeID, node.dataAddr, node.grpcAddr, node.registry, identity, pins)
 	directory.RegisterDirectoryServer(grpcSrv, node)
+	log.Printf("[Node %d] listening: grpc=%s data=%s (host=%s, bootstrap port=%d, min_nodes=%d)",
+		node.nodeID, node.grpcAddr, node.dataAddr, publicHost, node.bootstrapPort, node.minNodes)
 	return node
 }
 
 func (n *UniversalNode) Start() error {
-	// Регистрируем себя с ключами и обоими адресами
+	// Регистрируем себя с ключами и фактическими адресами
 	n.registry.AddOrUpdate(n.selfInfo())
 	log.Printf("[Node %d] registered with country=%s, city=%s", n.nodeID, n.country, n.city)
 
-	go func() {
-		lis, err := net.Listen("tcp", n.grpcAddr)
-		if err != nil {
-			log.Fatalf("[Node %d] gRPC listen: %v", n.nodeID, err)
-		}
-		log.Printf("[Node %d] gRPC on %s", n.nodeID, n.grpcAddr)
-		n.grpcServer.Serve(lis)
-	}()
+	go n.grpcServer.Serve(n.grpcLis)
+	go n.dataLoop()
+	// Встречный порт занимаем синхронно до joinLoop: если сети на машине
+	// нет, этот узел — основатель и не должен "вступать" через сам себя.
+	n.tryBindBootstrap()
+	go n.bootstrapLoop()
 
-	// Запускаем discovery (multicast + localhost)
+	// LAN-обнаружение (multicast) — ускоритель, не обязательное звено
 	go n.discovery.Start()
 
-	// Запускаем gossip
+	// Gossip: синхронизация реестра между всеми узлами
 	n.gossip = NewGossip(n.nodeID, n.registry, n.pins, []string{})
 
-	// Активируем роль (если вручную задана) или ждём автоназначения
+	// Роль: вручную — сразу; иначе ждём кворума min_nodes
 	if n.initialRole != "" {
 		log.Printf("[Node %d] manually activating role: %s", n.nodeID, n.initialRole)
 		n.ActivateRole(NodeRole(n.initialRole))
 	} else {
-		// Ждём 15 секунд, чтобы узлы обнаружили друг друга, затем назначаем роль
-		go func() {
-			time.Sleep(15 * time.Second)
-			n.assignRole()
-		}()
+		go n.roleWaitLoop()
 	}
 
 	n.balancer = NewBalancer(n.nodeID, n.registry, n.maxLoad, func(role string) error {
@@ -894,7 +821,7 @@ func (n *UniversalNode) Start() error {
 	go n.updateAddrMapLoop()
 	go n.announceLoop()
 	go n.sessionCleanupLoop()
-	go n.seedJoinLoop()
+	go n.joinLoop()
 	go n.announcerLoop()
 	go n.syncLoop()
 	go n.roleGuardLoop()
@@ -902,85 +829,159 @@ func (n *UniversalNode) Start() error {
 	return nil
 }
 
-// selfInfo — полная подписанная запись о себе для реестра и анонсов.
-// ВАЖНО: не вызывать при удержании n.mu (иначе дедлок на RLock).
-func (n *UniversalNode) selfInfo() *NodeInfo {
+// ---------- Серверная часть: единый приёмник трафика ----------
+
+// dataLoop — единственный слушатель трафика: читает пакеты и
+// диспетчеризует их активному модулю роли. Смена роли не трогает
+// сокеты — меняется только обработчик.
+func (n *UniversalNode) dataLoop() {
+	if n.dataConn != nil {
+		buf := make([]byte, 65536)
+		for {
+			nr, addr, err := n.dataConn.ReadFromUDP(buf)
+			if err != nil {
+				return
+			}
+			data := make([]byte, nr)
+			copy(data, buf[:nr])
+			n.dispatchPacket(data, addr)
+		}
+	}
+	if n.dataLis != nil {
+		for {
+			conn, err := n.dataLis.Accept()
+			if err != nil {
+				return
+			}
+			go n.tlsConnLoop(conn)
+		}
+	}
+}
+
+func (n *UniversalNode) tlsConnLoop(conn net.Conn) {
+	defer conn.Close()
+	buf := make([]byte, 65536)
+	for {
+		nr, err := conn.Read(buf)
+		if err != nil {
+			return
+		}
+		data := make([]byte, nr)
+		copy(data, buf[:nr])
+		n.dispatchPacket(data, conn.RemoteAddr())
+	}
+}
+
+func (n *UniversalNode) dispatchPacket(data []byte, src net.Addr) {
 	n.mu.RLock()
-	role := n.currentRole
+	mod := n.activeModule
 	n.mu.RUnlock()
-	return n.selfInfoLocked(role)
+	if mod == nil {
+		return // роль ещё не назначена — пакет никому не нужен
+	}
+	go func() {
+		if err := mod.HandlePacket(data, src); err != nil {
+			log.Printf("[%s] packet error: %v", mod.Role(), err)
+		}
+	}()
 }
 
-// selfInfoLocked — сборка записи без захвата замка; вызывать из
-// коде, уже работающего под n.mu (например, ActivateRole).
-func (n *UniversalNode) selfInfoLocked(role NodeRole) *NodeInfo {
-	nodeType := string(RoleIdle)
-	if role != RoleIdle {
-		nodeType = string(role)
-	}
-	ts := time.Now().UnixNano()
-	edPub, _ := n.identity.EdKeys()
-	_, xPub := n.identity.X25519Keys()
-	info := &NodeInfo{
-		ID:        n.nodeID,
-		Address:   n.publicAddr,
-		GrpcAddr:  n.grpcPublic,
-		PublicKey: edPub,
-		X25519Pub: xPub,
-		NodeType:  nodeType,
-		Active:    true,
-		Country:   n.country,
-		City:      n.city,
-		LastSeen:  time.Now(),
-		RegTS:     ts,
-		TlsFP:     n.identity.CertFP(),
-	}
-	info.RegSig, info.RotationSig = n.identity.SignRegistration(n.nodeID, info.Address, info.GrpcAddr, ts)
-	return info
-}
+// ---------- Встречный (bootstrap) порт ----------
 
-// seedJoinLoop — вступление в сеть через DNS seed: узел с нулевым
-// конфигом резолвит seed-домен, забирает реестр и анонсирует себя.
-// Далее сеть живёт на gossip/announce и seed не требуется; цикл
-// переподключается, если узел остался единственный (все пиров пропали).
-func (n *UniversalNode) seedJoinLoop() {
-	if n.seedDomain == "" {
-		log.Printf("[Node %d] seed_domain not set: joining via LAN multicast only", n.nodeID)
-		return
-	}
+// bootstrapLoop — все узлы периодически пытаются занять встречный
+// порт сети (рендезвус для новых узлов на этой машине). Первый
+// занявший — основатель сети; при его смерти порт автоматически
+// перехватывается следующим (атомарно решает ОС).
+func (n *UniversalNode) bootstrapLoop() {
+	n.tryBindBootstrap()
 	ticker := time.NewTicker(10 * time.Second)
 	defer ticker.Stop()
-	lastResolve := time.Time{}
+	for range ticker.C {
+		if n.holdsBootstrap.Load() {
+			continue
+		}
+		n.tryBindBootstrap()
+	}
+}
+
+func (n *UniversalNode) tryBindBootstrap() {
+	lis, err := net.Listen("tcp", ":"+strconv.Itoa(n.bootstrapPort))
+	if err != nil {
+		return // порт занят другим узлом — он держит рендезвус
+	}
+	n.bsMu.Lock()
+	n.bootstrapLis = lis
+	n.bsMu.Unlock()
+	n.holdsBootstrap.Store(true)
+	log.Printf("[Node %d] acquired bootstrap port %d: local rendezvous for new nodes", n.nodeID, n.bootstrapPort)
+	go n.grpcServer.Serve(lis) // gRPC-сервер умеет обслуживать несколько слушателей
+}
+
+// ---------- Клиентская часть: вступление в сеть ----------
+
+// joinLoop — подключение к существующим узлам: сначала к встречному
+// порту на этой машине, затем (опционально) к внешним seed-узлам.
+// Повторяется, пока узел не найдёт сеть или не станет основателем.
+func (n *UniversalNode) joinLoop() {
+	ticker := time.NewTicker(10 * time.Second)
+	defer ticker.Stop()
 	for {
-		n.seedJoinOnce(&lastResolve)
+		n.joinOnce()
 		<-ticker.C
 	}
 }
 
-func (n *UniversalNode) seedJoinOnce(lastResolve *time.Time) {
-	// Уже в сети и кеш адресов свежий — seed не нужен
-	if n.hasOtherActiveNodes() && time.Since(*lastResolve) < 5*time.Minute {
+func (n *UniversalNode) joinOnce() {
+	joined := n.hasOtherActiveNodes()
+
+	// 1) Встречный порт на своей машине
+	if !joined && !n.holdsBootstrap.Load() {
+		addr := net.JoinHostPort("127.0.0.1", strconv.Itoa(n.bootstrapPort))
+		if n.tryJoinPeer(addr) {
+			log.Printf("[Node %d] joined network via local bootstrap %s", n.nodeID, addr)
+			return
+		}
+	}
+
+	// 2) Внешние seed-узлы (если настроены)
+	if n.seedDomain == "" {
+		return
+	}
+	if joined && time.Since(n.lastSeedResolve) < 5*time.Minute {
+		return
+	}
+	if !joined && !n.lastSeedResolve.IsZero() && time.Since(n.lastSeedResolve) < 5*time.Minute {
 		return
 	}
 	addrs, err := ResolveSeedAddrs(n.seedDomain, n.seedPort)
 	if err != nil {
 		log.Printf("[Node %d] seed resolve %q failed: %v", n.nodeID, n.seedDomain, err)
+		n.lastSeedResolve = time.Now()
 		return
 	}
-	*lastResolve = time.Now()
+	n.lastSeedResolve = time.Now()
 	for _, addr := range addrs {
-		if addr == n.grpcAddr || addr == n.grpcPublic || n.isSelfAddr(addr) {
-			continue // это мы сами
+		if n.tryJoinPeer(addr) {
+			log.Printf("[Node %d] joined network via seed %s", n.nodeID, addr)
+			return
 		}
-		if err := n.pullRegistry(addr); err != nil {
-			log.Printf("[Node %d] seed pull from %s failed: %v", n.nodeID, addr, err)
-			continue
-		}
-		if err := n.pushRegister(addr); err != nil {
-			log.Printf("[Node %d] seed register to %s failed: %v", n.nodeID, addr, err)
-		}
-		log.Printf("[Node %d] joined network via seed %s", n.nodeID, addr)
 	}
+}
+
+// tryJoinPeer забирает реестр у пира и анонсирует себя ему.
+func (n *UniversalNode) tryJoinPeer(addr string) bool {
+	if addr == n.grpcAddr || n.isSelfAddr(addr) {
+		return false
+	}
+	if err := n.pullRegistry(addr); err != nil {
+		log.Printf("[Node %d] join pull from %s failed: %v", n.nodeID, addr, err)
+		return false
+	}
+	if err := n.pushRegister(addr); err != nil {
+		// Реестр уже получен; анонс повторит announceLoop
+		log.Printf("[Node %d] warning: joined via %s but register failed: %v", n.nodeID, addr, err)
+	}
+	return true
 }
 
 func (n *UniversalNode) hasOtherActiveNodes() bool {
@@ -1006,49 +1007,166 @@ func (n *UniversalNode) isSelfAddr(addr string) bool {
 	if isWildcardHost(host) || host == "127.0.0.1" || host == "::1" {
 		return true
 	}
-	return host == hostPart(n.publicAddr)
+	return host == n.publicHost
 }
 
-// announcerLoop — отслеживание роли аннонсера ("первый узел" — точка
-// входа сети). Роль вычисляется детерминированно из реестра; при падении
-// аннонсера её принимает следующий минимальный ID (failover <= 30с).
-func (n *UniversalNode) announcerLoop() {
+// ---------- Ожидание кворума и назначение ролей ----------
+
+// roleWaitLoop — роли назначаются, когда в сети наберётся minNodes
+// активных узлов (включая себя). До этого узел работает как есть:
+// слушает, отдаёт реестр, может держать bootstrap-порт, но роль не
+// занимает. Если узлов мало — ждёт подключения новых.
+func (n *UniversalNode) roleWaitLoop() {
 	ticker := time.NewTicker(5 * time.Second)
 	defer ticker.Stop()
-	was := false
+	lastLogged := -1
 	for range ticker.C {
-		id, ok := n.registry.AnnouncerID()
-		is := ok && id == n.nodeID
-		if is == was {
-			continue
+		n.mu.RLock()
+		role := n.currentRole
+		n.mu.RUnlock()
+		if role != RoleIdle {
+			return
 		}
-		was = is
-		if is {
-			log.Printf("[Node %d] I am the announcer: network entry point is %s", n.nodeID, n.publicAddr)
-		} else if ok {
-			log.Printf("[Node %d] no longer announcer (now node %d)", n.nodeID, id)
+		nodes := n.registry.GetAllNodes()
+		if len(nodes) >= n.minNodes {
+			log.Printf("[Node %d] network reached %d nodes (minimum %d), assigning roles", n.nodeID, len(nodes), n.minNodes)
+			n.assignRole()
+			return
+		}
+		if len(nodes) != lastLogged {
+			lastLogged = len(nodes)
+			log.Printf("[Node %d] waiting for nodes: %d of %d (roles activate when the network is big enough)", n.nodeID, len(nodes), n.minNodes)
 		}
 	}
 }
 
-// syncLoop — триггерная синхронизация: при появлении в реестре узла,
-// от которого мы ещё не загружали реестр, сразу забираем его (ускоряет
-// сходимость вместо ожидания следующего цикла gossip).
-func (n *UniversalNode) syncLoop() {
-	ticker := time.NewTicker(10 * time.Second)
+func (n *UniversalNode) assignRole() {
+	nodes := n.registry.GetAllNodes()
+	if len(nodes) == 0 {
+		log.Printf("[Node %d] no other nodes found, becoming entry", n.nodeID)
+		n.ActivateRole(RoleEntry)
+		return
+	}
+	// Сортируем по ID
+	sorted := make([]uint32, 0, len(nodes))
+	for _, node := range nodes {
+		sorted = append(sorted, node.ID)
+	}
+	sort.Slice(sorted, func(i, j int) bool { return sorted[i] < sorted[j] })
+	// Находим свою позицию
+	var myPos int
+	for i, id := range sorted {
+		if id == n.nodeID {
+			myPos = i
+			break
+		}
+	}
+	// Распределяем роли: Entry, Mid, Exit, Entry, Mid, Exit...
+	roleIdx := myPos % 3
+	var role NodeRole
+	switch roleIdx {
+	case 0:
+		role = RoleEntry
+	case 1:
+		role = RoleMid
+	case 2:
+		role = RoleExit
+	}
+	log.Printf("[Node %d] assigned role %s (position %d of %d)", n.nodeID, role, myPos, len(sorted))
+	if n.currentRole == role {
+		// Роль не меняется — только обновляем реестр (без рестарта)
+		n.registry.AddOrUpdate(n.selfInfoLocked(role))
+		return
+	}
+	n.ActivateRole(role)
+}
+
+// roleGuardLoop — страховка от «дыр» в ролях: если в сети >= 3 активных
+// узлов, но какая-то роль (entry/mid/exit) не занята (узел с ролью упал),
+// все узлы детерминированно перераспределяют роли по ID.
+func (n *UniversalNode) roleGuardLoop() {
+	ticker := time.NewTicker(30 * time.Second)
 	defer ticker.Stop()
 	for range ticker.C {
-		if len(n.pulledFrom) > 1024 {
-			n.pulledFrom = make(map[string]bool)
+		nodes := n.registry.GetAllNodes()
+		if len(nodes) < 3 {
+			continue
 		}
-		for _, node := range n.registry.GetAllNodes() {
-			if node.ID == n.nodeID || node.GrpcAddr == "" || n.pulledFrom[node.GrpcAddr] {
-				continue
-			}
-			n.pulledFrom[node.GrpcAddr] = true
-			if err := n.pullRegistry(node.GrpcAddr); err != nil {
-				log.Printf("[Node %d] sync from new peer %s failed: %v", n.nodeID, node.GrpcAddr, err)
-			}
+		entries := n.registry.GetNodes(string(RoleEntry), "")
+		mids := n.registry.GetNodes(string(RoleMid), "")
+		exits := n.registry.GetNodes(string(RoleExit), "")
+		if len(entries) > 0 && len(mids) > 0 && len(exits) > 0 {
+			continue
+		}
+		log.Printf("[Node %d] role gap detected (entry=%d mid=%d exit=%d), rebalancing roles", n.nodeID, len(entries), len(mids), len(exits))
+		n.assignRole()
+	}
+}
+
+// ---------- Реестр: собственная запись ----------
+
+// selfInfo — полная подписанная запись о себе для реестра и анонсов.
+// ВАЖНО: не вызывать при удержании n.mu (иначе дедлок на RLock).
+func (n *UniversalNode) selfInfo() *NodeInfo {
+	n.mu.RLock()
+	role := n.currentRole
+	n.mu.RUnlock()
+	return n.selfInfoLocked(role)
+}
+
+// selfInfoLocked — сборка записи без захвата замка; вызывать из
+// коде, уже работающего под n.mu (например, ActivateRole).
+func (n *UniversalNode) selfInfoLocked(role NodeRole) *NodeInfo {
+	nodeType := string(RoleIdle)
+	if role != RoleIdle {
+		nodeType = string(role)
+	}
+	ts := time.Now().UnixNano()
+	edPub, _ := n.identity.EdKeys()
+	_, xPub := n.identity.X25519Keys()
+	info := &NodeInfo{
+		ID:        n.nodeID,
+		Address:   n.dataAddr,
+		GrpcAddr:  n.grpcAddr,
+		PublicKey: edPub,
+		X25519Pub: xPub,
+		NodeType:  nodeType,
+		Active:    true,
+		Country:   n.country,
+		City:      n.city,
+		LastSeen:  time.Now(),
+		RegTS:     ts,
+		TlsFP:     n.identity.CertFP(),
+	}
+	info.RegSig, info.RotationSig = n.identity.SignRegistration(n.nodeID, info.Address, info.GrpcAddr, ts)
+	return info
+}
+
+// ---------- Фоновые циклы ----------
+
+func (n *UniversalNode) heartbeatLoop() {
+	ticker := time.NewTicker(5 * time.Second)
+	defer ticker.Stop()
+	for range ticker.C {
+		n.registry.AddOrUpdate(n.selfInfo())
+	}
+}
+
+func (n *UniversalNode) updateAddrMapLoop() {
+	ticker := time.NewTicker(5 * time.Second)
+	defer ticker.Stop()
+	n.addrMap.SetAll(n.registry.GetAllNodes())
+	for range ticker.C {
+		n.addrMap.SetAll(n.registry.GetAllNodes())
+	}
+}
+
+func (n *UniversalNode) sessionCleanupLoop() {
+	ticker := time.NewTicker(1 * time.Minute)
+	defer ticker.Stop()
+	for range ticker.C {
+		if removed := n.sessionStore.Cleanup(time.Now()); removed > 0 {
+			log.Printf("[Node %d] cleaned up %d expired sessions", n.nodeID, removed)
 		}
 	}
 }
@@ -1132,6 +1250,50 @@ func (n *UniversalNode) pullRegistry(addr string) error {
 	return nil
 }
 
+// announcerLoop — отслеживание роли аннонсера ("первый узел" — точка
+// входа сети). Роль вычисляется детерминированно из реестра; при падении
+// аннонсера её принимает следующий минимальный ID (failover <= 30с).
+func (n *UniversalNode) announcerLoop() {
+	ticker := time.NewTicker(5 * time.Second)
+	defer ticker.Stop()
+	was := false
+	for range ticker.C {
+		id, ok := n.registry.AnnouncerID()
+		is := ok && id == n.nodeID
+		if is == was {
+			continue
+		}
+		was = is
+		if is {
+			log.Printf("[Node %d] I am the announcer: network entry point is %s", n.nodeID, n.dataAddr)
+		} else if ok {
+			log.Printf("[Node %d] no longer announcer (now node %d)", n.nodeID, id)
+		}
+	}
+}
+
+// syncLoop — триггерная синхронизация: при появлении в реестре узла,
+// от которого мы ещё не загружали реестр, сразу забираем его (ускоряет
+// сходимость вместо ожидания следующего цикла gossip).
+func (n *UniversalNode) syncLoop() {
+	ticker := time.NewTicker(10 * time.Second)
+	defer ticker.Stop()
+	for range ticker.C {
+		if len(n.pulledFrom) > 1024 {
+			n.pulledFrom = make(map[string]bool)
+		}
+		for _, node := range n.registry.GetAllNodes() {
+			if node.ID == n.nodeID || node.GrpcAddr == "" || n.pulledFrom[node.GrpcAddr] {
+				continue
+			}
+			n.pulledFrom[node.GrpcAddr] = true
+			if err := n.pullRegistry(node.GrpcAddr); err != nil {
+				log.Printf("[Node %d] sync from new peer %s failed: %v", n.nodeID, node.GrpcAddr, err)
+			}
+		}
+	}
+}
+
 // rotationLoop периодически ротирует ключи узла (X25519 + ed25519).
 // Новая регистрация подписывается обоими ключами: получатели принимают
 // ротацию как легитимную и отклоняют захват ID.
@@ -1151,103 +1313,11 @@ func (n *UniversalNode) rotationLoop(interval time.Duration) {
 	}
 }
 
-func (n *UniversalNode) assignRole() {
-	nodes := n.registry.GetAllNodes()
-	if len(nodes) == 0 {
-		log.Printf("[Node %d] no other nodes found, becoming entry", n.nodeID)
-		n.ActivateRole(RoleEntry)
-		return
-	}
-	// Сортируем по ID
-	sorted := make([]uint32, 0, len(nodes))
-	for _, node := range nodes {
-		sorted = append(sorted, node.ID)
-	}
-	sort.Slice(sorted, func(i, j int) bool { return sorted[i] < sorted[j] })
-	// Находим свою позицию
-	var myPos int
-	for i, id := range sorted {
-		if id == n.nodeID {
-			myPos = i
-			break
-		}
-	}
-	// Распределяем роли: Entry, Mid, Exit, Entry, Mid, Exit...
-	roleIdx := myPos % 3
-	var role NodeRole
-	switch roleIdx {
-	case 0:
-		role = RoleEntry
-	case 1:
-		role = RoleMid
-	case 2:
-		role = RoleExit
-	}
-	log.Printf("[Node %d] assigned role %s (position %d of %d)", n.nodeID, role, myPos, len(sorted))
-	if n.currentRole == role {
-		// Роль не меняется — только обновляем реестр (без рестарта модуля)
-		n.registry.AddOrUpdate(n.selfInfoLocked(role))
-		return
-	}
-	n.ActivateRole(role)
-}
-
-// roleGuardLoop — страховка от «дыр» в ролях: если в сети >= 3 активных
-// узлов, но какая-то роль (entry/mid/exit) не занята (например, носитель
-// роли упал), все узлы детерминированно перераспределяют роли по ID.
-// Все узлы вычисляют одну и ту же карту — согласование без консенсуса.
-// При < 3 узлах перестроение невозможно в принципе (нужны все три роли)
-// и не выполняется, чтобы не дёргать узлы.
-func (n *UniversalNode) roleGuardLoop() {
-	ticker := time.NewTicker(30 * time.Second)
-	defer ticker.Stop()
-	for range ticker.C {
-		nodes := n.registry.GetAllNodes()
-		if len(nodes) < 3 {
-			continue
-		}
-		entries := n.registry.GetNodes(string(RoleEntry), "")
-		mids := n.registry.GetNodes(string(RoleMid), "")
-		exits := n.registry.GetNodes(string(RoleExit), "")
-		if len(entries) > 0 && len(mids) > 0 && len(exits) > 0 {
-			continue
-		}
-		log.Printf("[Node %d] role gap detected (entry=%d mid=%d exit=%d), rebalancing roles", n.nodeID, len(entries), len(mids), len(exits))
-		n.assignRole()
-	}
-}
-
-func (n *UniversalNode) heartbeatLoop() {
-	ticker := time.NewTicker(5 * time.Second)
-	defer ticker.Stop()
-	for range ticker.C {
-		n.registry.AddOrUpdate(n.selfInfo())
-	}
-}
-
-func (n *UniversalNode) updateAddrMapLoop() {
-	ticker := time.NewTicker(5 * time.Second)
-	defer ticker.Stop()
-	n.addrMap.SetAll(n.registry.GetAllNodes())
-	for range ticker.C {
-		n.addrMap.SetAll(n.registry.GetAllNodes())
-	}
-}
-
-func (n *UniversalNode) sessionCleanupLoop() {
-	ticker := time.NewTicker(1 * time.Minute)
-	defer ticker.Stop()
-	for range ticker.C {
-		if removed := n.sessionStore.Cleanup(time.Now()); removed > 0 {
-			log.Printf("[Node %d] cleaned up %d expired sessions", n.nodeID, removed)
-		}
-	}
-}
+// ---------- gRPC методы ----------
 
 // regTimestampTolerance — допуск расхождения часов при проверке подписи.
 const regTimestampTolerance = 5 * time.Minute
 
-// gRPC методы
 func (n *UniversalNode) RegisterNode(ctx context.Context, req *directory.RegisterRequest) (*directory.RegisterResponse, error) {
 	var x25519 [32]byte
 	copy(x25519[:], req.X25519Pub)
@@ -1327,25 +1397,18 @@ func (n *UniversalNode) SyncRegistry(ctx context.Context, req *directory.SyncReq
 
 func (n *UniversalNode) ActivateRole(role NodeRole) error {
 	log.Printf("[Node %d] ActivateRole called with role: %s", n.nodeID, role)
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	if n.activeModule != nil {
-		n.activeModule.Stop()
-	}
 	mod, ok := n.modules[role]
 	if !ok {
 		return errors.New("unknown role")
 	}
-	if err := mod.Start(n.udpPort); err != nil {
-		return err
-	}
+	n.mu.Lock()
 	n.activeModule = mod
 	n.currentRole = role
+	n.mu.Unlock()
 
-	// Обновляем реестр полной подписанной записью (роль изменена).
-	// Замок уже удерживается: используем selfInfoLocked без RLock.
-	n.registry.AddOrUpdate(n.selfInfoLocked(role))
+	// Обновляем реестр полной подписанной записью (роль изменена)
+	n.registry.AddOrUpdate(n.selfInfo())
 
-	log.Printf("[Node %d] ActivateRole: role %s activated, registry updated (country=%s)", n.nodeID, role, n.country)
+	log.Printf("[Node %d] ActivateRole: role %s activated (country=%s)", n.nodeID, role, n.country)
 	return nil
 }

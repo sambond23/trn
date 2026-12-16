@@ -2,46 +2,45 @@ package internal
 
 import (
 	"fmt"
-	"log"
 	"net"
 	"os"
-	"strconv"
 	"time"
 
 	"gopkg.in/yaml.v3"
 )
 
 type Config struct {
-	NodeID      uint32  `yaml:"node_id"`     // 0 = автогенерация
-	Listen      string  `yaml:"listen"`      // bind-адрес для трафика (деф. ":4433")
-	PublicAddr  string  `yaml:"public_addr"` // публичный "ip:порт_трафика" для анонса (за NAT)
-	GrpcListen  string  `yaml:"grpc_listen"` // bind-адрес gRPC (деф. ":50051")
-	SeedDomain  string  `yaml:"seed_domain"` // домен seed-узлов (A/AAAA-записи = адреса узлов)
-	SeedPort    int     `yaml:"seed_port"`   // gRPC-порт seed-узлов (деф. 50051)
-	Transport   string  `yaml:"transport"`   // "udp" или "tls"
-	CertFile    string  `yaml:"cert_file"`
-	KeyFile     string  `yaml:"key_file"`
-	Country     string  `yaml:"country"`
-	City        string  `yaml:"city"`
-	ExitAddr    string  `yaml:"exit_addr"`    // для Exit-узла (может быть пустым)
-	MaxLoad     float64 `yaml:"max_load"`     // для балансировки
-	InitialRole string  `yaml:"initial_role"` // опционально, если хотите вручную задать
-	KeyRotation string  `yaml:"key_rotation"` // период ротации ключей узла (напр. "24h", "0" — выключить)
+	NodeID        uint32  `yaml:"node_id"`        // 0 = автогенерация
+	Listen        string  `yaml:"listen"`         // фиксированный bind для трафика; пусто = свободный порт от ОС
+	GrpcListen    string  `yaml:"grpc_listen"`    // фиксированный bind для gRPC; пусто = свободный порт от ОС
+	PublicAddr    string  `yaml:"public_addr"`    // хост для анонса в реестре; пусто = IP этой машины
+	BootstrapPort int     `yaml:"bootstrap_port"` // встречный порт сети на машине (деф. 50051)
+	MinNodes      int     `yaml:"min_nodes"`      // минимум узлов для назначения ролей (деф. 3; 1 = одиночный режим)
+	SeedDomain    string  `yaml:"seed_domain"`    // внешние seed-узлы: домен или список "host:port"
+	SeedPort      int     `yaml:"seed_port"`      // gRPC-порт seed-узлов (деф. 50051)
+	Transport     string  `yaml:"transport"`      // "udp" или "tls" (между узлами)
+	CertFile      string  `yaml:"cert_file"`      // фиксированный TLS-сертификат (опционально)
+	KeyFile       string  `yaml:"key_file"`
+	Country       string  `yaml:"country"`
+	City          string  `yaml:"city"`
+	ExitAddr      string  `yaml:"exit_addr"` // целевой адрес для Exit-узла; пусто = демо-режим
+	MaxLoad       float64 `yaml:"max_load"`
+	InitialRole   string  `yaml:"initial_role"` // "entry"/"mid"/"exit" вручную; пусто = авто после кворума
+	KeyRotation   string  `yaml:"key_rotation"` // период ротации ключей ("24h", "0" — выключить)
 
 	// Клиентские поля
-	BootNodes   []string `yaml:"boot_nodes"`   // gRPC-адреса (или домены) узлов для получения реестра
+	BootNodes   []string `yaml:"boot_nodes"`   // якоря для получения реестра (IP/домен, порт или host:port)
 	ExitCountry string   `yaml:"exit_country"` // желаемая страна выхода
 
-	keyRotation    time.Duration // разобранный key_rotation
-	grpcPublicAddr string        // gRPC-адрес для анонса в реестре
+	keyRotation time.Duration
 }
 
 const (
-	defaultKeyRotation = 24 * time.Hour
-	minKeyRotation     = time.Minute
-	DefaultSeedPort    = 50051
-	defaultListen      = ":4433"
-	defaultGrpcListen  = ":50051"
+	defaultKeyRotation   = 24 * time.Hour
+	minKeyRotation       = time.Minute
+	DefaultSeedPort      = 50051
+	DefaultBootstrapPort = 50051
+	DefaultMinNodes      = 3
 )
 
 func LoadConfig(path string) (*Config, error) {
@@ -59,19 +58,18 @@ func LoadConfig(path string) (*Config, error) {
 	if cfg.MaxLoad == 0 {
 		cfg.MaxLoad = 0.8
 	}
-	if cfg.Listen == "" {
-		cfg.Listen = defaultListen
-	}
-	if cfg.GrpcListen == "" {
-		cfg.GrpcListen = defaultGrpcListen
-	}
 	if cfg.SeedPort <= 0 {
 		cfg.SeedPort = DefaultSeedPort
 	}
-	if cfg.PublicAddr == "" {
-		cfg.PublicAddr = detectPublicAddr(cfg.Listen)
+	if cfg.BootstrapPort <= 0 {
+		cfg.BootstrapPort = DefaultBootstrapPort
 	}
-	cfg.grpcPublicAddr = detectGrpcPublicAddr(&cfg)
+	if cfg.MinNodes == 0 {
+		cfg.MinNodes = DefaultMinNodes
+	}
+	if cfg.MinNodes < 0 {
+		cfg.MinNodes = 1
+	}
 	if cfg.KeyRotation != "" {
 		d, err := time.ParseDuration(cfg.KeyRotation)
 		if err != nil {
@@ -84,40 +82,23 @@ func LoadConfig(path string) (*Config, error) {
 	} else {
 		cfg.keyRotation = defaultKeyRotation
 	}
-	if isWildcardHost(hostPart(cfg.PublicAddr)) {
-		log.Printf("[Config] warning: public address %q is not reachable from outside; set public_addr explicitly when behind NAT", cfg.PublicAddr)
-	}
 	return &cfg, nil
 }
 
-// detectPublicAddr — публичный адрес трафика: явный public_addr или
-// auto-detected локальный IP с портом из listen (bind-адрес может быть wildcard).
-func detectPublicAddr(listen string) string {
-	if !isWildcardHost(hostPart(listen)) {
-		return listen // bind уже на конкретном адресе
+// advertisedHost — хост для анонса в реестре: явный public_addr,
+// либо конкретный хост bind-адреса, либо IP этой машины (auto-detected),
+// либо loopback.
+func advertisedHost(publicAddr, listen string) string {
+	if h := hostPart(publicAddr); h != "" && !isWildcardHost(h) {
+		return h
 	}
-	ip := detectLocalIP()
-	if ip == "" {
-		return listen
+	if h := hostPart(listen); h != "" && !isWildcardHost(h) {
+		return h
 	}
-	return net.JoinHostPort(ip, portPart(listen, "4433"))
-}
-
-// detectGrpcPublicAddr — gRPC-адрес для анонса: хост из public_addr
-// (или auto-detected) и порт из grpc_listen.
-func detectGrpcPublicAddr(cfg *Config) string {
-	host := hostPart(cfg.PublicAddr)
-	if host == "" || isWildcardHost(host) {
-		if ip := detectLocalIP(); ip != "" {
-			host = ip
-		} else {
-			host = hostPart(cfg.GrpcListen)
-		}
+	if ip := detectLocalIP(); ip != "" {
+		return ip
 	}
-	if host == "" {
-		host = "127.0.0.1"
-	}
-	return net.JoinHostPort(host, portPart(cfg.GrpcListen, strconv.Itoa(DefaultSeedPort)))
+	return "127.0.0.1"
 }
 
 func hostPart(addr string) string {
@@ -128,20 +109,12 @@ func hostPart(addr string) string {
 	return host
 }
 
-func portPart(addr, def string) string {
-	_, port, err := net.SplitHostPort(addr)
-	if err != nil || port == "" {
-		return def
-	}
-	return port
-}
-
 func isWildcardHost(host string) bool {
 	return host == "" || host == "0.0.0.0" || host == "::" || host == "[::]"
 }
 
-// detectLocalIP — локальный IP, через который узел выходит в сеть
-// (UDP connect пакет не отправляет; за NAT вернёт внутренний адрес —
+// detectLocalIP — IP этой машины, через который она выходит в сеть
+// (UDP connect пакет не отправляет; за NAT вернётся внутренний адрес —
 // для публичного доступа задайте public_addr вручную).
 func detectLocalIP() string {
 	conn, err := net.Dial("udp", "8.8.8.8:80")

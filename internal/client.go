@@ -54,6 +54,8 @@ func NewTRNClient(cfg *Config) *TRNClient {
 		exitCountry: cfg.ExitCountry,
 		pktCh:       make(chan *Packet, 64),
 	}
+	// Адреса на встречном (bootstrap) порту — TOFU: его владелец выборный
+	c.pins.SetBootstrapPort(cfg.BootstrapPort)
 	if cfg.Transport == "tls" {
 		log.Printf("[Client] warning: TLS transport supported only between nodes; client uses UDP")
 	}

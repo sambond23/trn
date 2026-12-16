@@ -107,6 +107,42 @@ type stubError string
 
 func (e stubError) Error() string { return string(e) }
 
+// TestPinStoreBootstrapTofu: встречный (bootstrap) порт — владелец
+// выборный (перехватывается после смерти предыдущего), поэтому для
+// адресов на этом порту отпечаток обновляется (TOFU), а обычные
+// адреса остаются строгими.
+func TestPinStoreBootstrapTofu(t *testing.T) {
+	cert1, err := internal.GenerateSelfSignedCert(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cert2, err := internal.GenerateSelfSignedCert(2)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	pins := internal.NewPinStore()
+	pins.SetBootstrapPort(50051)
+
+	bootstrap := "127.0.0.1:50051"
+	if err := pins.VerifyFor(bootstrap, cert1.Leaf); err != nil {
+		t.Fatalf("first bootstrap contact failed: %v", err)
+	}
+	// Смена владельца bootstrap-порта (другой сертификат) — принимается
+	if err := pins.VerifyFor(bootstrap, cert2.Leaf); err != nil {
+		t.Fatalf("bootstrap handover rejected: %v", err)
+	}
+
+	// Обычный адрес остаётся строгим
+	peer := "10.0.0.5:41234"
+	if err := pins.VerifyFor(peer, cert1.Leaf); err != nil {
+		t.Fatalf("first peer contact failed: %v", err)
+	}
+	if err := pins.VerifyFor(peer, cert2.Leaf); err == nil {
+		t.Fatal("fingerprint mismatch on strict address accepted (MitM)")
+	}
+}
+
 // TestAnnouncerElection проверяет детерминированный выбор аннонсера:
 // минимальный ID среди активных; устаревшие записи исключаются.
 func TestAnnouncerElection(t *testing.T) {

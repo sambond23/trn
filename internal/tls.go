@@ -8,13 +8,11 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
-	"encoding/pem"
 	"errors"
 	"fmt"
-	"log"
 	"math/big"
 	"net"
-	"os"
+	"strconv"
 	"sync"
 	"time"
 )
@@ -53,57 +51,16 @@ func CertFingerprint(cert *x509.Certificate) [32]byte {
 	return sha256.Sum256(cert.Raw)
 }
 
-// defaultCertPaths — пути файлов персистентного TLS-ключа узла
-// (стабильный отпечаток между перезапусками, как host key у SSH).
-func defaultCertPaths(nodeID uint32) (string, string) {
-	return fmt.Sprintf("trn_tls_%d.crt", nodeID), fmt.Sprintf("trn_tls_%d.key", nodeID)
-}
-
-// LoadOrGenerateCert загружает сертификат из certFile/keyFile (если заданы),
-// иначе из персистентных файлов trn_tls_<id>.crt/.key, а если их нет —
-// генерирует новый и сохраняет на диск.
+// LoadOrGenerateCert загружает сертификат из certFile/keyFile (если заданы —
+// фиксированная идентичность для развёртывания), иначе генерирует новый
+// в памяти. Порты узла теперь автоматические, поэтому персистентность
+// сертификата между перезапусками потеряла смысл: адрес узла меняется
+// при каждом старте, а отпечатки пинятся из подписанного реестра.
 func LoadOrGenerateCert(nodeID uint32, certFile, keyFile string) (tls.Certificate, error) {
 	if certFile != "" && keyFile != "" {
 		return tls.LoadX509KeyPair(certFile, keyFile)
 	}
-	crtPath, keyPath := defaultCertPaths(nodeID)
-	if data, err := os.ReadFile(crtPath); err == nil {
-		block, _ := pem.Decode(data)
-		if block != nil {
-			cert, err := tls.LoadX509KeyPair(crtPath, keyPath)
-			if err == nil {
-				return cert, nil
-			}
-			log.Printf("[TLS] node %d: failed to load %s (%v), regenerating", nodeID, crtPath, err)
-		}
-	}
-	cert, err := GenerateSelfSignedCert(nodeID)
-	if err != nil {
-		return tls.Certificate{}, err
-	}
-	if err := saveCert(cert, crtPath, keyPath); err != nil {
-		log.Printf("[TLS] node %d: warning: cannot persist certificate: %v", nodeID, err)
-	} else {
-		log.Printf("[TLS] node %d: certificate saved to %s", nodeID, crtPath)
-	}
-	return cert, nil
-}
-
-func saveCert(cert tls.Certificate, crtPath, keyPath string) error {
-	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: cert.Certificate[0]})
-	ecKey, ok := cert.PrivateKey.(*ecdsa.PrivateKey)
-	if !ok {
-		return errors.New("unsupported private key type")
-	}
-	keyDER, err := x509.MarshalECPrivateKey(ecKey)
-	if err != nil {
-		return err
-	}
-	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})
-	if err := os.WriteFile(crtPath, certPEM, 0600); err != nil {
-		return err
-	}
-	return os.WriteFile(keyPath, keyPEM, 0600)
+	return GenerateSelfSignedCert(nodeID)
 }
 
 // ---------- PinStore ----------
@@ -112,13 +69,25 @@ func saveCert(cert tls.Certificate, crtPath, keyPath string) error {
 // Известный отпечаток обязан совпасть (защита от MitM даже при подмене DNS/IP);
 // незнакомый адрес запоминается по принципу TOFU, но при получении подписанной
 // записи реестра отпечаток перезаписывается доверенным значением.
+//
+// Исключение — bootstrap-порт (встречный порт сети): его владелец выборный
+// (любой узел может занять его после смерти предыдущего), поэтому для
+// адресов на этом порту действует режим TOFU с обновлением отпечатка.
 type PinStore struct {
-	mu   sync.RWMutex
-	pins map[string][32]byte
+	mu            sync.RWMutex
+	pins          map[string][32]byte
+	bootstrapPort int
 }
 
 func NewPinStore() *PinStore {
 	return &PinStore{pins: make(map[string][32]byte)}
+}
+
+// SetBootstrapPort включает TOFU-режим для адресов на этом порту.
+func (p *PinStore) SetBootstrapPort(port int) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.bootstrapPort = port
 }
 
 func (p *PinStore) Add(addr string, fp [32]byte) {
@@ -139,6 +108,11 @@ func (p *PinStore) VerifyFor(addr string, cert *x509.Certificate) error {
 	fp := CertFingerprint(cert)
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if p.bootstrapPort > 0 && addrPort(addr) == p.bootstrapPort {
+		// Встречный порт: владелец выборный, отпечаток обновляется (TOFU)
+		p.pins[addr] = fp
+		return nil
+	}
 	if known, ok := p.pins[addr]; ok {
 		if known != fp {
 			return fmt.Errorf("TLS fingerprint mismatch for %s (possible MitM)", addr)
@@ -148,6 +122,19 @@ func (p *PinStore) VerifyFor(addr string, cert *x509.Certificate) error {
 	// TOFU: незнакомый адрес — запоминаем отпечаток
 	p.pins[addr] = fp
 	return nil
+}
+
+// addrPort — номер порта из адреса "host:port" (0, если адрес не разобран).
+func addrPort(addr string) int {
+	_, portStr, err := net.SplitHostPort(addr)
+	if err != nil {
+		return 0
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil {
+		return 0
+	}
+	return port
 }
 
 // ClientTLSConfig — tls.Config для подключения к узлу с адресом addr:
