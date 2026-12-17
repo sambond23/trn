@@ -38,11 +38,13 @@ type TRNClient struct {
 	exitCountry      string // желаемая страна exit-узла (для повторного выбора)
 	selectedExit     uint32
 	session          *Session
+	sessMu           sync.RWMutex // guard'ит указатель сессии; Session неизменяема после создания
+	setupMu          sync.Mutex   // сериализует установку сессии (без двойных handshake)
 	udpConn          *net.UDPConn // постоянный сокет: отправка и приём ответов
 	pktCh            chan *Packet
-	msgSeq           int // номер сообщения в сессии (для групп фрагментов)
-	lastSendTime     time.Time
-	lastResponseTime time.Time
+	msgSeq           int          // номер сообщения в сессии (для групп фрагментов)
+	lastSendTime     atomic.Int64 // unix nanos (атомарно: пишется отправителем, читается dropStaleSession)
+	lastResponseTime atomic.Int64 // unix nanos
 	respCount        atomic.Int64
 
 	respMu     sync.Mutex
@@ -52,6 +54,22 @@ type TRNClient struct {
 	streamsMu    sync.Mutex
 	streams      map[uint32]*Stream
 	nextStreamID uint32
+}
+
+// getSession возвращает неизменяемый снимок указателя на сессию (nil, если
+// сессии нет). читатели (recvLoop, отправители) берут снимок и дальше
+// работают с ним без блокировки — Session после создания не мутируется.
+func (c *TRNClient) getSession() *Session {
+	c.sessMu.RLock()
+	defer c.sessMu.RUnlock()
+	return c.session
+}
+
+// setSession атомарно подменяет указатель сессии (nil — сброс).
+func (c *TRNClient) setSession(s *Session) {
+	c.sessMu.Lock()
+	c.session = s
+	c.sessMu.Unlock()
 }
 
 // responseGrace — если после отправки дольше этого времени не пришёл
@@ -435,11 +453,12 @@ func packRoute(route []uint32) []byte {
 
 // encryptOnion шифрует данные всеми слоями в обратном порядке:
 // внешним оказывается слой exit-узла, entry снимает свой слой первым.
-func (c *TRNClient) encryptOnion(data []byte) ([]byte, error) {
+// Принимает снимок сессии (вызывается с immutable *Session).
+func encryptOnion(sess *Session, data []byte) ([]byte, error) {
 	enc := data
-	for i := len(c.session.Keys) - 1; i >= 0; i-- {
+	for i := len(sess.Keys) - 1; i >= 0; i-- {
 		var err error
-		enc, err = EncryptLayer(c.session.Keys[i], enc)
+		enc, err = EncryptLayer(sess.Keys[i], enc)
 		if err != nil {
 			return nil, err
 		}
@@ -450,11 +469,11 @@ func (c *TRNClient) encryptOnion(data []byte) ([]byte, error) {
 func (c *TRNClient) SendData(data []byte) error {
 	c.dropStaleSession()
 	err := c.sendWithSession(data)
-	if err != nil && c.session != nil {
+	if err != nil && c.getSession() != nil {
 		// Ключи сессии устарели (например, узел ротировал ключи):
 		// следующая отправка выполнит новый handshake со свежим реестром.
 		log.Printf("[Client] session error (%v), re-handshake on next send", err)
-		c.session = nil
+		c.setSession(nil)
 	}
 	return err
 }
@@ -463,26 +482,29 @@ func (c *TRNClient) SendData(data []byte) error {
 //   - exit сессии отсутствует, сменил роль или его запись устарела;
 //   - с момента последней отправки давно (> responseGrace) и ответа так и не было.
 func (c *TRNClient) dropStaleSession() {
-	if c.session == nil || len(c.session.RouteNodes) == 0 {
+	sess := c.getSession()
+	if sess == nil || len(sess.RouteNodes) == 0 {
 		return
 	}
-	exitID := c.session.RouteNodes[len(c.session.RouteNodes)-1]
+	exitID := sess.RouteNodes[len(sess.RouteNodes)-1]
 	if n, ok := c.registry.GetNode(exitID); !ok ||
 		n.NodeType != "exit" || time.Since(n.LastSeen) > 30*time.Second {
 		log.Printf("[Client] session exit %d is no longer valid, re-handshaking", exitID)
-		c.session = nil
+		c.setSession(nil)
 		return
 	}
-	if c.lastSendTime.After(c.lastResponseTime) && time.Since(c.lastSendTime) > responseGrace {
+	send := time.Unix(0, c.lastSendTime.Load())
+	resp := time.Unix(0, c.lastResponseTime.Load())
+	if send.After(resp) && time.Since(send) > responseGrace {
 		log.Printf("[Client] no response since last send, session path suspected dead, re-handshaking")
-		c.session = nil
+		c.setSession(nil)
 	}
 }
 
 // DropSession принудительно сбрасывает сессию и выбор exit
 // (следующая отправка выполнит новый handshake).
 func (c *TRNClient) DropSession() {
-	c.session = nil
+	c.setSession(nil)
 	c.selectedExit = 0
 }
 
@@ -494,18 +516,22 @@ func (c *TRNClient) ResponseCount() int64 {
 func (c *TRNClient) sendWithSession(data []byte) error {
 	// Новая сессия: или первый запуск, или израсходованы FragmentID
 	// (1 байт: ~85 трёхфрагментных сообщений на сессию).
-	if c.session == nil || c.msgSeq >= 85 {
+	if c.getSession() == nil || c.msgSeq >= 85 {
 		if err := c.ensureSession(); err != nil {
 			return err
 		}
 	}
+	sess := c.getSession() // единый immutable-снимок на всю отправку
+	if sess == nil {
+		return errors.New("no active session")
+	}
 
 	if len(data) <= maxPlainPayload {
-		enc, err := c.encryptOnion(data)
+		enc, err := encryptOnion(sess, data)
 		if err != nil {
 			return err
 		}
-		return c.sendPacket(c.makePacket(0, 1, 0, enc))
+		return c.sendPacket(sess, c.makePacket(sess, 0, 1, 0, enc))
 	}
 
 	// Фрагментация Шамира: n=FragTotal частей, восстановление по FragThreshold.
@@ -516,13 +542,13 @@ func (c *TRNClient) sendWithSession(data []byte) error {
 		return err
 	}
 	for i, frag := range frags {
-		enc, err := c.encryptOnion(frag)
+		enc, err := encryptOnion(sess, frag)
 		if err != nil {
 			return err
 		}
 		fragID := byte(c.msgSeq*int(FragTotal) + i)
-		pkt := c.makePacket(fragID, FragTotal, byte(FlagFragment), enc)
-		if err := c.sendPacket(pkt); err != nil {
+		pkt := c.makePacket(sess, fragID, FragTotal, byte(FlagFragment), enc)
+		if err := c.sendPacket(sess, pkt); err != nil {
 			log.Printf("send fragment %d error: %v", i, err)
 		}
 	}
@@ -558,19 +584,19 @@ func (c *TRNClient) ensureSession() error {
 		c.selectedExit = 0
 		return err
 	}
-	c.session = sess
+	c.setSession(sess)
 	c.msgSeq = 0
 	return nil
 }
 
-func (c *TRNClient) makePacket(fragID, total, flags byte, payload []byte) *Packet {
-	routeBytes := packRoute(c.session.RouteNodes)
+func (c *TRNClient) makePacket(sess *Session, fragID, total, flags byte, payload []byte) *Packet {
+	routeBytes := packRoute(sess.RouteNodes)
 	return &Packet{
 		Version:        Version,
 		HopIndex:       0,
-		TotalHops:      byte(len(c.session.RouteNodes)),
+		TotalHops:      byte(len(sess.RouteNodes)),
 		Flags:          Flags(flags),
-		SessionID:      c.session.ID,
+		SessionID:      sess.ID,
 		RouteVector:    routeBytes,
 		FragmentID:     fragID,
 		TotalFragments: total,
@@ -579,8 +605,8 @@ func (c *TRNClient) makePacket(fragID, total, flags byte, payload []byte) *Packe
 	}
 }
 
-func (c *TRNClient) sendPacket(pkt *Packet) error {
-	entry, ok := c.registry.GetNode(c.session.RouteNodes[0])
+func (c *TRNClient) sendPacket(sess *Session, pkt *Packet) error {
+	entry, ok := c.registry.GetNode(sess.RouteNodes[0])
 	if !ok {
 		return errors.New("entry node not in registry")
 	}
@@ -591,7 +617,7 @@ func (c *TRNClient) sendPacket(pkt *Packet) error {
 	if _, err := c.udpConn.WriteToUDP(pkt.Marshal(), entryAddr); err != nil {
 		return err
 	}
-	c.lastSendTime = time.Now()
+	c.lastSendTime.Store(time.Now().UnixNano())
 	return nil
 }
 
@@ -599,12 +625,13 @@ func (c *TRNClient) sendPacket(pkt *Packet) error {
 // Пакеты со флагом FlagStream — сообщения стримов (туннель), они уходят
 // в handleStreamMsg; остальные — обычный ответ (онResponse/печать).
 func (c *TRNClient) handleReturn(pkt *Packet) {
-	c.lastResponseTime = time.Now()
-	if c.session == nil || len(c.session.Keys) == 0 {
+	c.lastResponseTime.Store(time.Now().UnixNano())
+	sess := c.getSession()
+	if sess == nil || len(sess.Keys) == 0 {
 		log.Printf("[Client] response received but no active session")
 		return
 	}
-	key := c.session.Keys[len(c.session.Keys)-1]
+	key := sess.Keys[len(sess.Keys)-1]
 	plain, err := DecryptLayer(key, pkt.Payload)
 	if err != nil {
 		log.Printf("[Client] failed to decrypt response: %v", err)
@@ -674,18 +701,30 @@ func (c *TRNClient) OpenStream(host string, port int) (*Stream, error) {
 }
 
 // sendStreamMsg отправляет сообщение стрима: лук-шифрование + FlagStream.
+// Потокобезопасно для нескольких одновременных стримов: установка сессии
+// сериализована setupMu, а шифрование/отправка работают с единым
+// immutable-снимком сессии (без повторных чтений c.session).
 func (c *TRNClient) sendStreamMsg(msg *StreamMsg) error {
+	c.setupMu.Lock()
 	c.dropStaleSession()
-	if c.session == nil {
-		if err := c.ensureSession(); err != nil {
+	if c.getSession() == nil {
+		err := c.ensureSession()
+		c.setupMu.Unlock()
+		if err != nil {
 			return err
 		}
+	} else {
+		c.setupMu.Unlock()
 	}
-	enc, err := c.encryptOnion(msg.Marshal())
+	sess := c.getSession() // единый снимок на всю отправку
+	if sess == nil {
+		return errors.New("no active session")
+	}
+	enc, err := encryptOnion(sess, msg.Marshal())
 	if err != nil {
 		return err
 	}
-	return c.sendPacket(c.makePacket(0, 1, byte(FlagStream), enc))
+	return c.sendPacket(sess, c.makePacket(sess, 0, 1, byte(FlagStream), enc))
 }
 
 // handleStreamMsg маршрутизирует входящее сообщение стрима нужному потоку.

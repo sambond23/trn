@@ -22,6 +22,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"trn/internal"
 	"trn/mobile"
@@ -38,10 +39,15 @@ func main() {
 	tunnelHTTP := flag.String("tunnel-http", "", "тест туннеля M2: HTTP GET через туннель TRN, формат host:port")
 	mobileSelftest := flag.Bool("mobile-selftest", false, "самопроверка gomobile-API (пакет mobile): connect/sendTest/status/disconnect")
 	socks5Selftest := flag.Bool("socks5-selftest", false, "самопроверка SOCKS5→TRN моста: HTTP GET через мост в интернет")
+	socks5Addr := flag.String("socks5", "", "постоянный SOCKS5→TRN прокси на указанном адресе (напр. 127.0.0.1:1080) — трафик приложений через TRN")
 	flag.Parse()
 
 	cfg := loadConfig(*configPath)
 
+	if *socks5Addr != "" {
+		runSocks5Proxy(*socks5Addr)
+		return
+	}
 	if *socks5Selftest {
 		runSocks5Selftest()
 		return
@@ -261,11 +267,33 @@ func runMobileSelftest() {
 	log.Printf("[MobileSelftest] ALL SUCCESS: gomobile-API works end-to-end")
 }
 
+// runSocks5Proxy — постоянный SOCKS5→TRN прокси: трафик приложений/браузера,
+// адрес которого укажет пользователь, идёт через сеть TRN. Блокируется.
+func runSocks5Proxy(addr string) {
+	cli := internal.NewTRNClient(&internal.Config{
+		BootstrapPort: internal.DefaultBootstrapPort,
+		SeedPort:      internal.DefaultSeedPort,
+	})
+	if err := cli.Connect(); err != nil {
+		log.Fatalf("[Socks5] connect: %v", err)
+	}
+	if _, err := cli.SelectExit(""); err != nil {
+		log.Fatalf("[Socks5] exit select: %v", err)
+	}
+	bridge, err := internal.NewSocks5Bridge(cli, addr)
+	if err != nil {
+		log.Fatalf("[Socks5] listen %s: %v", addr, err)
+	}
+	log.Printf("[Socks5] TRN SOCKS5-прокси на %s", bridge.Addr())
+	log.Printf("[Socks5] Укажите этот SOCKS5-адрес в браузере/приложениях — трафик пойдёт через TRN. Ctrl+C для остановки.")
+	bridge.Serve() // блокируется до остановки
+}
+
 // runSocks5Selftest — десктоп-проверка ядра пути B (tun2socks+SOCKS5):
-// поднимает SOCKS5→TRN мост и делает HTTP GET через него. Путь:
+// поднимает SOCKS5→TRN мост и делает Н ОДНОВРЕМЕННЫХ HTTP GET через него
+// (имитация нагрузки браузера: много соединений параллельно). Путь:
 // http.Client → SOCKS5 → мост → TRN-стрим → exit (dial example.com:80) →
-// интернет → обратно. Проверяет мост целиком, без tun2socks/TUN (те — на
-// устройстве, M3b). Exit-узел не меняется.
+// интернет → обратно. Проверяет мост и потокобезопасность стримов целиком.
 func runSocks5Selftest() {
 	cli := internal.NewTRNClient(&internal.Config{
 		BootstrapPort: internal.DefaultBootstrapPort,
@@ -293,24 +321,43 @@ func runSocks5Selftest() {
 		Transport: &http.Transport{Dial: dialer.Dial},
 		Timeout:   30 * time.Second,
 	}
+
+	const n = 8 // одновременных запросов (как вкладки/ресурсы браузера)
 	const target = "http://example.com/"
-	log.Printf("[Socks5Selftest] GET %s via SOCKS5→TRN→exit", target)
-	resp, err := client.Get(target)
-	if err != nil {
-		log.Fatalf("[Socks5Selftest] GET failed: %v", err)
+	log.Printf("[Socks5Selftest] %d concurrent GET %s via SOCKS5→TRN→exit", n, target)
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	ok, fail := 0, 0
+	for i := 1; i <= n; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			resp, err := client.Get(target)
+			if err != nil {
+				mu.Lock()
+				fail++
+				mu.Unlock()
+				log.Printf("[Socks5Selftest] req %d: error %v", i, err)
+				return
+			}
+			body, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
+			resp.Body.Close()
+			mu.Lock()
+			if resp.StatusCode == 200 && len(body) > 0 {
+				ok++
+			} else {
+				fail++
+			}
+			mu.Unlock()
+			log.Printf("[Socks5Selftest] req %d: %s (%d bytes)", i, resp.Status, len(body))
+		}(i)
 	}
-	defer resp.Body.Close()
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-	log.Printf("[Socks5Selftest] status=%s, body=%d bytes", resp.Status, len(body))
-	if resp.StatusCode == 200 && len(body) > 0 {
-		preview := string(body)
-		if len(preview) > 200 {
-			preview = preview[:200] + "..."
-		}
-		log.Printf("[Socks5Selftest] body preview: %s", preview)
-		log.Printf("[Socks5Selftest] SUCCESS: HTTP %s through SOCKS5→TRN→exit→internet", resp.Status)
+	wg.Wait()
+	log.Printf("[Socks5Selftest] results: %d ok, %d fail (of %d concurrent)", ok, fail, n)
+	if ok == n {
+		log.Printf("[Socks5Selftest] SUCCESS: %d concurrent requests through SOCKS5→TRN→exit→internet", n)
 	} else {
-		log.Printf("[Socks5Selftest] FAIL: unexpected response %s", resp.Status)
+		log.Printf("[Socks5Selftest] FAIL: %d/%d failed", fail, n)
 		os.Exit(1)
 	}
 }
