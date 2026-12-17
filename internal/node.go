@@ -796,6 +796,10 @@ func NewUniversalNode(cfg *Config) *UniversalNode {
 	directory.RegisterDirectoryServer(grpcSrv, node)
 	log.Printf("[Node %d] listening: grpc=%s data=%s (host=%s, bootstrap port=%d, quorum=%d nodes)",
 		node.nodeID, node.grpcAddr, node.dataAddr, publicHost, node.bootstrapPort, node.minNodes)
+	if cfg.PublicAddr == "" && unreachableFromInternet(publicHost) {
+		log.Printf("[Node %d] WARNING: анонсирован приватный адрес %s — машина за NAT; другие узлы до неё не достучатся. Для локальной тестовой сети это нормально, но чтобы участвовать в публичной сети: задайте public_addr (внешний IP) и пробросьте на роутере порты %d/tcp (gRPC) и %d/udp (данные).",
+			node.nodeID, publicHost, node.bootstrapPort, dataPortNum)
+	}
 	return node
 }
 

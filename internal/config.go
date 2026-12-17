@@ -119,6 +119,26 @@ func isWildcardHost(host string) bool {
 	return host == "" || host == "0.0.0.0" || host == "::" || host == "[::]"
 }
 
+// unreachableFromInternet возвращает true, если анонсируемый хост — IP из
+// диапазонов, которые снаружи недостижимы: loopback, unspecified, link-local,
+// приватные (RFC1918/IPv6 ULA) и carrier-grade NAT (100.64.0.0/10). Это
+// типичный признак машины за NAT без проброса портов: в реестре появится
+// запись, до которой другие узлы не достучатся. Для хостнейма (не IP)
+// вернёт false — judgement невозможен.
+func unreachableFromInternet(host string) bool {
+	ip := net.ParseIP(host)
+	if ip == nil {
+		return false
+	}
+	if ip.IsLoopback() || ip.IsUnspecified() || ip.IsLinkLocalUnicast() || ip.IsPrivate() {
+		return true
+	}
+	if ip4 := ip.To4(); ip4 != nil && ip4[0] == 100 && ip4[1] >= 64 && ip4[1] <= 127 {
+		return true // carrier-grade NAT 100.64.0.0/10
+	}
+	return false
+}
+
 // detectLocalIP — IP этой машины, через который она выходит в сеть
 // (UDP connect пакет не отправляет; за NAT вернётся внутренний адрес —
 // для публичного доступа задайте public_addr вручную).
