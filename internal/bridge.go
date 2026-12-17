@@ -108,12 +108,12 @@ func tokenState(token string) string {
 // checkBridgeOrigin разрешает подключения к localhost-мосту из браузерных
 // страниц. Мост слушает только 127.0.0.1, поэтому стандартная строгая
 // сверка Origin с Host ломала бы легитимных клиентов: страница по file://
-// шлёт "Origin: null", а локальная http-страница на другом порту — свой
-// host:port. Разрешаем: отсутствие Origin (не-браузерные клиенты), "null"
-// (file://) и loopback-хосты (localhost/127.0.0.1/[::1] на любом порту).
-// Чужие домены отклоняются — это защита от cross-site WebSocket-запросов
-// (сторонний сайт не может заставить браузер жертвы подключиться к мосту);
-// при заданном bridge_token действует дополнительная проверка токена.
+// шлёт "Origin: null", локальная http-страница на другом порту — свой
+// host:port, а песочницы (OpenCode preview, Electron и т.п.) — свои схемы.
+// Разрешаем: отсутствие Origin (не-браузерные клиенты), "null" (file://),
+// loopback-хосты (localhost/127.0.0.1/[::1] на любом порту) и известные
+// песочные схемы (oc-preview://, chrome-extension://). Чужие домены
+// отклоняются — защита от cross-site WebSocket-запросов.
 func checkBridgeOrigin(r *http.Request) bool {
 	origin := r.Header.Get("Origin")
 	if origin == "" || origin == "null" {
@@ -122,6 +122,10 @@ func checkBridgeOrigin(r *http.Request) bool {
 	u, err := url.Parse(origin)
 	if err != nil {
 		return false
+	}
+	// Песочные схемы (OpenCode preview, расширения и т.п.)
+	if u.Scheme == "oc-preview" || u.Scheme == "chrome-extension" || u.Scheme == "moz-extension" {
+		return true
 	}
 	if host := u.Hostname(); host == "localhost" {
 		return true
