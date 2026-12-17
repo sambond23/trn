@@ -32,6 +32,7 @@ const (
 	FlagLast      Flags = 1 << 1
 	FlagHandshake Flags = 1 << 2 // HandshakeInit / HandshakeAck
 	FlagReturn    Flags = 1 << 3 // обратный путь: ответ целевого сервера к клиенту
+	FlagStream    Flags = 1 << 4 // мультиплексированные стримы (туннель): payload = StreamMsg
 )
 
 // Параметры фрагментации: данные режутся на FragTotal частей,

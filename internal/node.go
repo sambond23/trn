@@ -395,6 +395,10 @@ type ExitModule struct {
 	targetAddr string
 	fragsMu    sync.Mutex
 	frags      map[uint32]map[byte]map[byte][]byte // sid -> группа -> индекс -> данные
+
+	// Стримы (туннель): ключ — (sessionID, streamID), см. streamKey.
+	streamsMu sync.Mutex
+	streams   map[uint64]*exitStream
 }
 
 func NewExitModule(store *SessionStore, addrMap *AddrMap, pins *PinStore, nodeID uint32, identity *NodeIdentity, targetAddr, transport string) *ExitModule {
@@ -410,6 +414,7 @@ func NewExitModule(store *SessionStore, addrMap *AddrMap, pins *PinStore, nodeID
 		},
 		targetAddr: targetAddr,
 		frags:      make(map[uint32]map[byte]map[byte][]byte),
+		streams:    make(map[uint64]*exitStream),
 	}
 }
 
@@ -463,6 +468,10 @@ func (x *ExitModule) handleData(pkt *Packet) error {
 	plain, err := DecryptLayer(key, pkt.Payload)
 	if err != nil {
 		return err
+	}
+	if pkt.Flags&FlagStream != 0 {
+		x.handleStream(pkt, plain, key)
+		return nil
 	}
 	if pkt.Flags&FlagFragment != 0 {
 		x.handleFragment(pkt, plain)
@@ -593,6 +602,172 @@ func (x *ExitModule) sendResponse(pkt *Packet, key []byte, resp []byte) {
 		return
 	}
 	log.Printf("[Exit] response (%d bytes) sent back to client", len(resp))
+}
+
+// ---------- Стримы (туннель) ----------
+
+// streamKey объединяет (sessionID, streamID) в уникальный ключ стрима:
+// streamID assigns per-client, поэтому в глобальном реестре exit они
+// могут коллидировать между разными сессиями.
+func streamKey(sessionID, streamID uint32) uint64 {
+	return uint64(sessionID)<<32 | uint64(streamID)
+}
+
+// handleStream разбирает сообщение стрима и маршрутизирует его.
+func (x *ExitModule) handleStream(pkt *Packet, plain []byte, key []byte) {
+	msg, err := UnmarshalStreamMsg(plain)
+	if err != nil {
+		log.Printf("[Exit/Stream] bad stream msg: %v", err)
+		return
+	}
+	k := streamKey(pkt.SessionID, msg.StreamID)
+	switch msg.Type {
+	case StreamOpen:
+		x.streamOpen(pkt, key, msg)
+	case StreamData:
+		x.streamsMu.Lock()
+		st := x.streams[k]
+		x.streamsMu.Unlock()
+		if st == nil {
+			return // стрим уже закрыт или неизвестен
+		}
+		if _, werr := st.writeConn.Write(msg.Body); werr != nil {
+			log.Printf("[Exit/Stream] write to target failed: %v", werr)
+			x.closeExitStream(k, st, StreamReset)
+		}
+	case StreamClose:
+		x.streamsMu.Lock()
+		st := x.streams[k]
+		delete(x.streams, k)
+		x.streamsMu.Unlock()
+		if st != nil {
+			st.writeConn.Close()
+			if st.readConn != st.writeConn {
+				st.readConn.Close()
+			}
+			log.Printf("[Exit/Stream] stream %d closed by client", msg.StreamID)
+		}
+	default:
+		log.Printf("[Exit/Stream] unknown stream msg type %d", msg.Type)
+	}
+}
+
+// streamOpen обрабатывает запрос на открытие стрима: диалит цель (или
+// создаёт эхо-pipe), шлёт OPEN_OK и запускает стриминг ответа обратно.
+func (x *ExitModule) streamOpen(pkt *Packet, key []byte, msg *StreamMsg) {
+	target := string(msg.Body)
+	k := streamKey(pkt.SessionID, msg.StreamID)
+
+	var writeConn, readConn net.Conn
+	if target == "echo" {
+		// Спец-цель для проверки стримов без внешней сети: in-memory pipe.
+		a, b := net.Pipe()
+		writeConn, readConn = a, b
+	} else {
+		conn, err := net.DialTimeout("tcp", target, 10*time.Second)
+		if err != nil {
+			log.Printf("[Exit/Stream] dial %s failed: %v", target, err)
+			x.sendStreamMsg(pkt, key, &StreamMsg{Type: StreamOpenErr, StreamID: msg.StreamID, Body: []byte(err.Error())})
+			return
+		}
+		writeConn, readConn = conn, conn
+	}
+
+	st := &exitStream{
+		streamID:  msg.StreamID,
+		writeConn: writeConn,
+		readConn:  readConn,
+		sessionID: pkt.SessionID,
+		key:       key,
+		routeVec:  pkt.RouteVector,
+		hopIndex:  pkt.HopIndex,
+	}
+	x.streamsMu.Lock()
+	if len(x.streams) > 1024 {
+		// защита от накопления: чистим закрытые/старые
+		for kk, s := range x.streams {
+			s.writeConn.Close()
+			if s.readConn != s.writeConn {
+				s.readConn.Close()
+			}
+			delete(x.streams, kk)
+		}
+	}
+	x.streams[k] = st
+	x.streamsMu.Unlock()
+
+	if err := x.sendStreamMsg(pkt, key, &StreamMsg{Type: StreamOpenOK, StreamID: msg.StreamID}); err != nil {
+		log.Printf("[Exit/Stream] OPEN_OK send failed: %v", err)
+	}
+	log.Printf("[Exit/Stream] stream %d opened to %s (sid=%d)", msg.StreamID, target, pkt.SessionID)
+	go x.proxyStreamDownstream(k, st, pkt)
+}
+
+// proxyStreamDownstream читает ответ цели и стримит его клиенту пакетами
+// STREAM_DATA; при закрытии цели шлёт STREAM_CLOSE и убирает стрим.
+func (x *ExitModule) proxyStreamDownstream(k uint64, st *exitStream, pkt *Packet) {
+	buf := make([]byte, MaxStreamChunk)
+	for {
+		n, err := st.readConn.Read(buf)
+		if n > 0 {
+			data := make([]byte, n)
+			copy(data, buf[:n])
+			m := &StreamMsg{Type: StreamData, StreamID: st.streamID, Body: data}
+			if serr := x.sendStreamMsg(pkt, st.key, m); serr != nil {
+				log.Printf("[Exit/Stream] downstream send failed: %v", serr)
+			}
+		}
+		if err != nil {
+			x.closeExitStream(k, st, StreamClose)
+			return
+		}
+	}
+}
+
+// closeExitStream закрывает соединение цели и (опционально) сообщает
+// клиенту о завершении стрима.
+func (x *ExitModule) closeExitStream(k uint64, st *exitStream, notify byte) {
+	x.streamsMu.Lock()
+	delete(x.streams, k)
+	x.streamsMu.Unlock()
+	st.writeConn.Close()
+	if st.readConn != st.writeConn {
+		st.readConn.Close()
+	}
+	if notify != 0 {
+		_ = x.sendStreamMsg(pktForStream(st), st.key, &StreamMsg{Type: notify, StreamID: st.streamID})
+	}
+	log.Printf("[Exit/Stream] stream %d closed (sid=%d)", st.streamID, st.sessionID)
+}
+
+// pktForStream восстанавливает минимальный пакет для обратной маршрутизации
+// (нужны только RouteVector и позиция exit).
+func pktForStream(st *exitStream) *Packet {
+	return &Packet{
+		Version:     Version,
+		HopIndex:    st.hopIndex,
+		TotalHops:   byte(len(st.routeVec) / 4),
+		Flags:       FlagReturn | FlagStream,
+		SessionID:   st.sessionID,
+		RouteVector: st.routeVec,
+	}
+}
+
+// sendStreamMsg шифрует сообщение стрима ключом exit-слоя и отправляет
+// клиенту по маршруту обратно (пакет FlagReturn|FlagStream).
+func (x *ExitModule) sendStreamMsg(pkt *Packet, key []byte, msg *StreamMsg) error {
+	if key == nil {
+		return errors.New("session key missing")
+	}
+	enc, err := EncryptLayer(key, msg.Marshal())
+	if err != nil {
+		return err
+	}
+	pos := RoutePosition(pkt.RouteVector, x.nodeID)
+	if pos == 0 {
+		return errors.New("no path back to client")
+	}
+	return x.forwardPacket(pos-1, pkt, enc, FlagReturn|FlagStream)
 }
 
 // ---------- Balancer ----------

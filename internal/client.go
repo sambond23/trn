@@ -47,6 +47,11 @@ type TRNClient struct {
 
 	respMu     sync.Mutex
 	onResponse func([]byte) // колбэк ответа (устанавливает мост; иначе печать в лог)
+
+	// Стримы (туннель): реестр открытых клиентом стримов по streamID.
+	streamsMu    sync.Mutex
+	streams      map[uint32]*Stream
+	nextStreamID uint32
 }
 
 // responseGrace — если после отправки дольше этого времени не пришёл
@@ -490,33 +495,9 @@ func (c *TRNClient) sendWithSession(data []byte) error {
 	// Новая сессия: или первый запуск, или израсходованы FragmentID
 	// (1 байт: ~85 трёхфрагментных сообщений на сессию).
 	if c.session == nil || c.msgSeq >= 85 {
-		// Реестр мог устареть (ротация ключей, смена состава сети)
-		if err := c.refreshRegistry(); err != nil {
-			log.Printf("[Client] registry refresh failed (using cached): %v", err)
-		}
-		// Роли могли перераспределяться (узел перезапускался) — дождёмся
-		c.waitRolesReady(20 * time.Second)
-		// Выбранный exit мог умереть/перезапуститься — перепроверяем
-		if err := c.ensureExit(); err != nil {
+		if err := c.ensureSession(); err != nil {
 			return err
 		}
-		route, err := c.BuildRoute()
-		if err != nil {
-			return err
-		}
-		entry, ok := c.registry.GetNode(route[0])
-		if !ok {
-			return fmt.Errorf("entry node %d not found", route[0])
-		}
-		sess, err := c.handshake(entry, route)
-		if err != nil {
-			// Возможно, выбранный узел фактически мёртв, хотя запись ещё
-			// не устарела: при следующей попытке exit будет перепроверен.
-			c.selectedExit = 0
-			return err
-		}
-		c.session = sess
-		c.msgSeq = 0
 	}
 
 	if len(data) <= maxPlainPayload {
@@ -546,6 +527,39 @@ func (c *TRNClient) sendWithSession(data []byte) error {
 		}
 	}
 	c.msgSeq++
+	return nil
+}
+
+// ensureSession строит новую сессию (обновляет реестр, ждёт роли, выбирает
+// exit, handshakes с entry). Вызывается sendWithSession и OpenStream.
+func (c *TRNClient) ensureSession() error {
+	// Реестр мог устареть (ротация ключей, смена состава сети)
+	if err := c.refreshRegistry(); err != nil {
+		log.Printf("[Client] registry refresh failed (using cached): %v", err)
+	}
+	// Роли могли перераспределяться (узел перезапускался) — дождёмся
+	c.waitRolesReady(20 * time.Second)
+	// Выбранный exit мог умереть/перезапуститься — перепроверяем
+	if err := c.ensureExit(); err != nil {
+		return err
+	}
+	route, err := c.BuildRoute()
+	if err != nil {
+		return err
+	}
+	entry, ok := c.registry.GetNode(route[0])
+	if !ok {
+		return fmt.Errorf("entry node %d not found", route[0])
+	}
+	sess, err := c.handshake(entry, route)
+	if err != nil {
+		// Возможно, выбранный узел фактически мёртв, хотя запись ещё
+		// не устарела: при следующей попытке exit будет перепроверен.
+		c.selectedExit = 0
+		return err
+	}
+	c.session = sess
+	c.msgSeq = 0
 	return nil
 }
 
@@ -582,9 +596,10 @@ func (c *TRNClient) sendPacket(pkt *Packet) error {
 }
 
 // handleReturn расшифровывает ответ целевого сервера ключом exit-слоя.
+// Пакеты со флагом FlagStream — сообщения стримов (туннель), они уходят
+// в handleStreamMsg; остальные — обычный ответ (онResponse/печать).
 func (c *TRNClient) handleReturn(pkt *Packet) {
 	c.lastResponseTime = time.Now()
-	c.respCount.Add(1)
 	if c.session == nil || len(c.session.Keys) == 0 {
 		log.Printf("[Client] response received but no active session")
 		return
@@ -595,6 +610,16 @@ func (c *TRNClient) handleReturn(pkt *Packet) {
 		log.Printf("[Client] failed to decrypt response: %v", err)
 		return
 	}
+	if pkt.Flags&FlagStream != 0 {
+		msg, merr := UnmarshalStreamMsg(plain)
+		if merr != nil {
+			log.Printf("[Client] bad stream message in return: %v", merr)
+			return
+		}
+		c.handleStreamMsg(msg)
+		return
+	}
+	c.respCount.Add(1)
 	c.respMu.Lock()
 	cb := c.onResponse
 	c.respMu.Unlock()
@@ -603,6 +628,92 @@ func (c *TRNClient) handleReturn(pkt *Packet) {
 		return
 	}
 	fmt.Printf("[TRN] response (%d bytes): %s\n", len(plain), string(plain))
+}
+
+// ---------- Стримы (туннель) ----------
+
+// OpenStream открывает двусторонний стрим к цели. host == "echo" —
+// спец-цель для проверки стримов без внешней сети (exit эхоит данные).
+// Иначе exit диалит host:port и проксирует байты. Блокируется до
+// подтверждения открытия (OPEN_OK) или ~15с.
+func (c *TRNClient) OpenStream(host string, port int) (*Stream, error) {
+	c.streamsMu.Lock()
+	c.nextStreamID++
+	id := c.nextStreamID
+	if c.streams == nil {
+		c.streams = make(map[uint32]*Stream)
+	}
+	s := &Stream{
+		ID:     id,
+		cli:    c,
+		dataCh: make(chan []byte, 64),
+		openCh: make(chan error, 1),
+		doneCh: make(chan struct{}),
+	}
+	c.streams[id] = s
+	c.streamsMu.Unlock()
+
+	if err := c.sendStreamMsg(&StreamMsg{Type: StreamOpen, StreamID: id, Body: streamOpenBody(host, port)}); err != nil {
+		c.removeStream(id)
+		return nil, err
+	}
+	select {
+	case err := <-s.openCh:
+		if err != nil {
+			c.removeStream(id)
+			s.markClosed()
+			return nil, err
+		}
+		log.Printf("[Client] stream %d opened (target %s:%d)", id, host, port)
+		return s, nil
+	case <-time.After(15 * time.Second):
+		c.removeStream(id)
+		s.markClosed()
+		return nil, errors.New("stream open timeout")
+	}
+}
+
+// sendStreamMsg отправляет сообщение стрима: лук-шифрование + FlagStream.
+func (c *TRNClient) sendStreamMsg(msg *StreamMsg) error {
+	c.dropStaleSession()
+	if c.session == nil {
+		if err := c.ensureSession(); err != nil {
+			return err
+		}
+	}
+	enc, err := c.encryptOnion(msg.Marshal())
+	if err != nil {
+		return err
+	}
+	return c.sendPacket(c.makePacket(0, 1, byte(FlagStream), enc))
+}
+
+// handleStreamMsg маршрутизирует входящее сообщение стрима нужному потоку.
+func (c *TRNClient) handleStreamMsg(msg *StreamMsg) {
+	c.streamsMu.Lock()
+	s := c.streams[msg.StreamID]
+	c.streamsMu.Unlock()
+	if s == nil {
+		return // стрим уже закрыт
+	}
+	switch msg.Type {
+	case StreamOpenOK:
+		s.pushOpenResult(nil)
+	case StreamOpenErr:
+		s.pushOpenResult(fmt.Errorf("exit dial failed: %s", string(msg.Body)))
+	case StreamData:
+		s.pushData(msg.Body)
+	case StreamClose, StreamReset:
+		c.removeStream(msg.StreamID)
+		s.markClosed()
+	}
+}
+
+// removeStream убирает стрим из реестра (идемпотентно).
+func (c *TRNClient) removeStream(id uint32) {
+	c.streamsMu.Lock()
+	delete(c.streams, id)
+	c.streamsMu.Unlock()
 }
 
 func (c *TRNClient) Run() {
