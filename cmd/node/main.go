@@ -22,6 +22,7 @@ import (
 	"strings"
 	"time"
 	"trn/internal"
+	"trn/mobile"
 )
 
 func main() {
@@ -31,10 +32,15 @@ func main() {
 	wait := flag.Duration("wait", 10*time.Second, "время ожидания ответа в режиме --message")
 	tunnelEcho := flag.Bool("tunnel-echo", false, "тест туннеля M1: эхо-стрим через TRN (без внешней сети)")
 	tunnelHTTP := flag.String("tunnel-http", "", "тест туннеля M2: HTTP GET через туннель TRN, формат host:port")
+	mobileSelftest := flag.Bool("mobile-selftest", false, "самопроверка gomobile-API (пакет mobile): connect/sendTest/status/disconnect")
 	flag.Parse()
 
 	cfg := loadConfig(*configPath)
 
+	if *mobileSelftest {
+		runMobileSelftest()
+		return
+	}
 	if *tunnelEcho {
 		runWithTimeout(60*time.Second, func() { runTunnelEcho(cfg) })
 		return
@@ -214,4 +220,34 @@ func runTunnelHTTP(cfg *internal.Config, target string) {
 	} else {
 		log.Printf("[TunnelHTTP] WARNING: response does not look like HTTP")
 	}
+}
+
+// runMobileSelftest — самопроверка gomobile-API (пакет mobile) на живой
+// сети: connect → status → sendTest (TRN-ACK) → disconnect. Доказывает, что
+// логика, которую будет вызывать Android-приложение, работает (без самого
+// gomobile bind — он требует NDK и проверяется на этапе M3b).
+func runMobileSelftest() {
+	log.Printf("[MobileSelftest] status before connect: %s", mobile.Status())
+
+	if err := mobile.Connect("", ""); err != "" {
+		log.Fatalf("[MobileSelftest] connect failed: %s", err)
+	}
+	log.Printf("[MobileSelftest] connect OK, status: %s", mobile.Status())
+	if mobile.Status() != "connected" {
+		log.Fatalf("[MobileSelftest] expected status 'connected', got %q", mobile.Status())
+	}
+
+	resp := mobile.SendTest("mobile-selftest-2026", 20)
+	log.Printf("[MobileSelftest] sendTest response: %q", resp)
+	if !strings.Contains(resp, "TRN-ACK") {
+		log.Fatalf("[MobileSelftest] expected TRN-ACK in response, got %q", resp)
+	}
+	log.Printf("[MobileSelftest] sendTest SUCCESS")
+
+	mobile.Disconnect()
+	log.Printf("[MobileSelftest] disconnect, status: %s", mobile.Status())
+	if mobile.Status() != "disconnected" {
+		log.Fatalf("[MobileSelftest] expected status 'disconnected', got %q", mobile.Status())
+	}
+	log.Printf("[MobileSelftest] ALL SUCCESS: gomobile-API works end-to-end")
 }
