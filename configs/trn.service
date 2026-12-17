@@ -1,0 +1,14 @@
+[Unit]
+Description=TRN seed node
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/root/trn --config=/root/trn-seed.yaml
+Restart=on-failure
+RestartSec=3
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target
