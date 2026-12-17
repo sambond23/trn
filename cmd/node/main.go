@@ -15,14 +15,18 @@ package main
 
 import (
 	"flag"
+	"io"
 	"log"
 	"net"
+	"net/http"
 	"os"
 	"strconv"
 	"strings"
 	"time"
 	"trn/internal"
 	"trn/mobile"
+
+	"golang.org/x/net/proxy"
 )
 
 func main() {
@@ -33,10 +37,15 @@ func main() {
 	tunnelEcho := flag.Bool("tunnel-echo", false, "тест туннеля M1: эхо-стрим через TRN (без внешней сети)")
 	tunnelHTTP := flag.String("tunnel-http", "", "тест туннеля M2: HTTP GET через туннель TRN, формат host:port")
 	mobileSelftest := flag.Bool("mobile-selftest", false, "самопроверка gomobile-API (пакет mobile): connect/sendTest/status/disconnect")
+	socks5Selftest := flag.Bool("socks5-selftest", false, "самопроверка SOCKS5→TRN моста: HTTP GET через мост в интернет")
 	flag.Parse()
 
 	cfg := loadConfig(*configPath)
 
+	if *socks5Selftest {
+		runSocks5Selftest()
+		return
+	}
 	if *mobileSelftest {
 		runMobileSelftest()
 		return
@@ -250,4 +259,58 @@ func runMobileSelftest() {
 		log.Fatalf("[MobileSelftest] expected status 'disconnected', got %q", mobile.Status())
 	}
 	log.Printf("[MobileSelftest] ALL SUCCESS: gomobile-API works end-to-end")
+}
+
+// runSocks5Selftest — десктоп-проверка ядра пути B (tun2socks+SOCKS5):
+// поднимает SOCKS5→TRN мост и делает HTTP GET через него. Путь:
+// http.Client → SOCKS5 → мост → TRN-стрим → exit (dial example.com:80) →
+// интернет → обратно. Проверяет мост целиком, без tun2socks/TUN (те — на
+// устройстве, M3b). Exit-узел не меняется.
+func runSocks5Selftest() {
+	cli := internal.NewTRNClient(&internal.Config{
+		BootstrapPort: internal.DefaultBootstrapPort,
+		SeedPort:      internal.DefaultSeedPort,
+	})
+	if err := cli.Connect(); err != nil {
+		log.Fatalf("[Socks5Selftest] connect: %v", err)
+	}
+	if _, err := cli.SelectExit(""); err != nil {
+		log.Fatalf("[Socks5Selftest] exit select: %v", err)
+	}
+	bridge, err := internal.NewSocks5Bridge(cli, "127.0.0.1:0")
+	if err != nil {
+		log.Fatalf("[Socks5Selftest] bridge listen: %v", err)
+	}
+	go bridge.Serve()
+	defer bridge.Close()
+	log.Printf("[Socks5Selftest] SOCKS5→TRN bridge on %s", bridge.Addr())
+
+	dialer, err := proxy.SOCKS5("tcp", bridge.Addr(), nil, nil)
+	if err != nil {
+		log.Fatalf("[Socks5Selftest] socks dialer: %v", err)
+	}
+	client := &http.Client{
+		Transport: &http.Transport{Dial: dialer.Dial},
+		Timeout:   30 * time.Second,
+	}
+	const target = "http://example.com/"
+	log.Printf("[Socks5Selftest] GET %s via SOCKS5→TRN→exit", target)
+	resp, err := client.Get(target)
+	if err != nil {
+		log.Fatalf("[Socks5Selftest] GET failed: %v", err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	log.Printf("[Socks5Selftest] status=%s, body=%d bytes", resp.Status, len(body))
+	if resp.StatusCode == 200 && len(body) > 0 {
+		preview := string(body)
+		if len(preview) > 200 {
+			preview = preview[:200] + "..."
+		}
+		log.Printf("[Socks5Selftest] body preview: %s", preview)
+		log.Printf("[Socks5Selftest] SUCCESS: HTTP %s through SOCKS5→TRN→exit→internet", resp.Status)
+	} else {
+		log.Printf("[Socks5Selftest] FAIL: unexpected response %s", resp.Status)
+		os.Exit(1)
+	}
 }
