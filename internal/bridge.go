@@ -5,6 +5,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/url"
 	"strconv"
 	"sync"
 	"time"
@@ -53,7 +54,7 @@ func NewBridge(port int, token, exitCountry string, cfg *Config, statusFn func()
 		cli:         NewTRNClient(cfg),
 		statusFn:    statusFn,
 		clients:     make(map[*websocket.Conn]*sync.Mutex),
-		upgrader:    websocket.Upgrader{ReadBufferSize: 4096},
+		upgrader:    websocket.Upgrader{ReadBufferSize: 4096, CheckOrigin: checkBridgeOrigin},
 	}
 	b.cli.SetResponseCallback(func(payload []byte) {
 		b.broadcast(map[string]any{"type": "response", "message": string(payload)})
@@ -102,6 +103,32 @@ func tokenState(token string) string {
 		return "не задан — доступ для всех локальных клиентов"
 	}
 	return "задан, требуется ?token="
+}
+
+// checkBridgeOrigin разрешает подключения к localhost-мосту из браузерных
+// страниц. Мост слушает только 127.0.0.1, поэтому стандартная строгая
+// сверка Origin с Host ломала бы легитимных клиентов: страница по file://
+// шлёт "Origin: null", а локальная http-страница на другом порту — свой
+// host:port. Разрешаем: отсутствие Origin (не-браузерные клиенты), "null"
+// (file://) и loopback-хосты (localhost/127.0.0.1/[::1] на любом порту).
+// Чужие домены отклоняются — это защита от cross-site WebSocket-запросов
+// (сторонний сайт не может заставить браузер жертвы подключиться к мосту);
+// при заданном bridge_token действует дополнительная проверка токена.
+func checkBridgeOrigin(r *http.Request) bool {
+	origin := r.Header.Get("Origin")
+	if origin == "" || origin == "null" {
+		return true
+	}
+	u, err := url.Parse(origin)
+	if err != nil {
+		return false
+	}
+	if host := u.Hostname(); host == "localhost" {
+		return true
+	} else if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
+		return true
+	}
+	return false
 }
 
 // connectLoop подключает внутреннего клиента к сети TRN с повторами.
