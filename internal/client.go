@@ -14,6 +14,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"trn/internal/tunnel"
 	"trn/proto/directory"
 
 	"google.golang.org/grpc"
@@ -54,6 +55,9 @@ type TRNClient struct {
 	streamsMu    sync.Mutex
 	streams      map[uint32]*Stream
 	nextStreamID uint32
+
+	// IP-in-TRN туннель (VPN): входящие IP-пакеты от exit-шлюза.
+	tunnelCh chan []byte
 }
 
 // getSession возвращает неизменяемый снимок указателя на сессию (nil, если
@@ -87,6 +91,7 @@ func NewTRNClient(cfg *Config) *TRNClient {
 		seedPort:      cfg.SeedPort,
 		exitCountry:   cfg.ExitCountry,
 		pktCh:         make(chan *Packet, 64),
+		tunnelCh:      make(chan []byte, 256),
 	}
 	// Адреса на встречном (bootstrap) порту — TOFU: его владелец выборный
 	c.pins.SetBootstrapPort(cfg.BootstrapPort)
@@ -637,6 +642,23 @@ func (c *TRNClient) handleReturn(pkt *Packet) {
 		log.Printf("[Client] failed to decrypt response: %v", err)
 		return
 	}
+	if pkt.Flags&FlagTunnel != 0 {
+		tp, terr := tunnel.UnmarshalPacket(plain)
+		if terr != nil {
+			log.Printf("[Client] bad tunnel packet in return: %v", terr)
+			return
+		}
+		if tp.Type != tunnel.TypeReturn {
+			return
+		}
+		select {
+		case c.tunnelCh <- tp.Inner:
+		default:
+			// Буфер полон: дроп. Вложенный TCP ретранслирует потерю сам.
+			log.Printf("[Client] tunnel receive buffer full, dropping %d-byte packet", len(tp.Inner))
+		}
+		return
+	}
 	if pkt.Flags&FlagStream != 0 {
 		msg, merr := UnmarshalStreamMsg(plain)
 		if merr != nil {
@@ -700,11 +722,10 @@ func (c *TRNClient) OpenStream(host string, port int) (*Stream, error) {
 	}
 }
 
-// sendStreamMsg отправляет сообщение стрима: лук-шифрование + FlagStream.
-// Потокобезопасно для нескольких одновременных стримов: установка сессии
-// сериализована setupMu, а шифрование/отправка работают с единым
-// immutable-снимком сессии (без повторных чтений c.session).
-func (c *TRNClient) sendStreamMsg(msg *StreamMsg) error {
+// sendFlagged отправляет одиночный пакет с указанным флагом (FlagStream,
+// FlagTunnel): установка сессии сериализована setupMu, шифрование/отправка
+// работают с единым immutable-снимком сессии.
+func (c *TRNClient) sendFlagged(payload []byte, flags Flags) error {
 	c.setupMu.Lock()
 	c.dropStaleSession()
 	if c.getSession() == nil {
@@ -720,11 +741,34 @@ func (c *TRNClient) sendStreamMsg(msg *StreamMsg) error {
 	if sess == nil {
 		return errors.New("no active session")
 	}
-	enc, err := encryptOnion(sess, msg.Marshal())
+	enc, err := encryptOnion(sess, payload)
 	if err != nil {
 		return err
 	}
-	return c.sendPacket(sess, c.makePacket(sess, 0, 1, byte(FlagStream), enc))
+	return c.sendPacket(sess, c.makePacket(sess, 0, 1, byte(flags), enc))
+}
+
+// sendStreamMsg отправляет сообщение стрима: лук-шифрование + FlagStream.
+func (c *TRNClient) sendStreamMsg(msg *StreamMsg) error {
+	return c.sendFlagged(msg.Marshal(), FlagStream)
+}
+
+// SendTunnelPacket отправляет целый IPv4-пакет через сеть TRN на exit-шлюз
+// (IP-in-TRN). Ответы приходят в канал TunnelPackets.
+func (c *TRNClient) SendTunnelPacket(inner []byte) error {
+	if len(inner) < 20 || inner[0]>>4 != 4 {
+		return errors.New("tunnel: expected IPv4 packet")
+	}
+	if len(inner) > tunnel.MaxInnerSize() {
+		return fmt.Errorf("tunnel: packet too large (%d > %d)", len(inner), tunnel.MaxInnerSize())
+	}
+	tp := &tunnel.Packet{Type: tunnel.TypeData, Proto: tunnel.ProtoIPv4, Inner: inner}
+	return c.sendFlagged(tp.Marshal(), FlagTunnel)
+}
+
+// TunnelPackets возвращает канал входящих IP-пакетов из туннеля.
+func (c *TRNClient) TunnelPackets() <-chan []byte {
+	return c.tunnelCh
 }
 
 // handleStreamMsg маршрутизирует входящее сообщение стрима нужному потоку.

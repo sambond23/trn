@@ -40,10 +40,15 @@ func main() {
 	mobileSelftest := flag.Bool("mobile-selftest", false, "самопроверка gomobile-API (пакет mobile): connect/sendTest/status/disconnect")
 	socks5Selftest := flag.Bool("socks5-selftest", false, "самопроверка SOCKS5→TRN моста: HTTP GET через мост в интернет")
 	socks5Addr := flag.String("socks5", "", "постоянный SOCKS5→TRN прокси на указанном адресе (напр. 127.0.0.1:1080) — трафик приложений через TRN")
+	tunnelIPSelftest := flag.Bool("tunnel-ip-selftest", false, "самопроверка IP-in-TRN туннеля: ICMP-пакет через TRN → exit TUN+NAT → интернет")
 	flag.Parse()
 
 	cfg := loadConfig(*configPath)
 
+	if *tunnelIPSelftest {
+		runTunnelIPSelftest()
+		return
+	}
 	if *socks5Addr != "" {
 		runSocks5Proxy(*socks5Addr)
 		return

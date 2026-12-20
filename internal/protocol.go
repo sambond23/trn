@@ -33,6 +33,7 @@ const (
 	FlagHandshake Flags = 1 << 2 // HandshakeInit / HandshakeAck
 	FlagReturn    Flags = 1 << 3 // обратный путь: ответ целевого сервера к клиенту
 	FlagStream    Flags = 1 << 4 // мультиплексированные стримы (туннель): payload = StreamMsg
+	FlagTunnel    Flags = 1 << 5 // IP-in-TRN туннель: payload = tunnel.Packet (целый IP-пакет)
 )
 
 // Параметры фрагментации: данные режутся на FragTotal частей,

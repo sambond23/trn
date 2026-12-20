@@ -16,7 +16,7 @@ func TestUnreachableFromInternet(t *testing.T) {
 		{"192.168.1.50", true},
 		{"169.254.10.10", true},
 		{"fe80::1", true},
-		{"100.64.0.1", true},  // carrier-grade NAT
+		{"100.64.0.1", true}, // carrier-grade NAT
 		{"100.127.255.255", true},
 		// достижимы (публичные)
 		{"2.26.197.80", false},

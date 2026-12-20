@@ -26,8 +26,14 @@ type Config struct {
 	City          string  `yaml:"city"`
 	ExitAddr      string  `yaml:"exit_addr"` // целевой адрес для Exit-узла; пусто = демо-режим
 	MaxLoad       float64 `yaml:"max_load"`
-	InitialRole   string  `yaml:"initial_role"` // "entry"/"mid"/"exit" вручную; пусто = авто после кворума
-	KeyRotation   string  `yaml:"key_rotation"` // период ротации ключей ("24h", "0" — выключить)
+
+	// IP-in-TRN туннель (VPN): exit-сторона — TUN + NAT в интернет.
+	TunnelExit  bool   `yaml:"tunnel_exit"`  // этот узел обслуживает IP-туннель (TUN+NAT, требует root)
+	TunnelTun   string `yaml:"tunnel_tun"`   // имя TUN-интерфейса (деф. trn0)
+	TunnelCIDR  string `yaml:"tunnel_cidr"`  // подсеть шлюза (деф. 10.0.0.1/24)
+	TunnelExt   string `yaml:"tunnel_ext"`   // внешний интерфейс NAT (пусто = по default route)
+	InitialRole string `yaml:"initial_role"` // "entry"/"mid"/"exit" вручную; пусто = авто после кворума
+	KeyRotation string `yaml:"key_rotation"` // период ротации ключей ("24h", "0" — выключить)
 
 	// Клиентские поля
 	BootNodes   []string `yaml:"boot_nodes"`   // якоря для получения реестра (IP/домен, порт или host:port)
@@ -68,6 +74,12 @@ func LoadConfig(path string) (*Config, error) {
 	}
 	if cfg.BootstrapPort <= 0 {
 		cfg.BootstrapPort = DefaultBootstrapPort
+	}
+	if cfg.TunnelTun == "" {
+		cfg.TunnelTun = "trn0"
+	}
+	if cfg.TunnelCIDR == "" {
+		cfg.TunnelCIDR = "10.0.0.1/24"
 	}
 	if cfg.BridgePort == nil {
 		p := DefaultBridgePort

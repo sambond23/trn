@@ -13,6 +13,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"trn/internal/tunnel"
 	"trn/proto/directory"
 
 	"google.golang.org/grpc"
@@ -89,13 +90,29 @@ type moduleCore struct {
 	addrMap   *AddrMap
 	pins      *PinStore
 	transport string
+
+	// udpReply — слушающий UDP-сокет узла (его data-порт). Через него
+	// отправляются все UDP-ответы и пересылки: источник всегда совпадает
+	// с адресом, на который клиент/пир слал запрос. Это критично для
+	// клиентов за NAT: ответ с эфемерного порта NAT бы отбросил.
+	udpReply *net.UDPConn
 }
 
 func (b *moduleCore) Role() NodeRole { return b.role }
 
 // dialAndWrite отправляет данные на адрес с учётом настроенного транспорта.
 // TLS-соединения проверяют отпечаток сертификата узла по PinStore.
+// Для UDP используется слушающий сокет узла (udpReply), а не новый
+// эфемерный: ответы клиенту должны приходить с того же порта, куда он слал.
 func (b *moduleCore) dialAndWrite(addr string, data []byte) error {
+	if b.transport != "tls" && b.udpReply != nil {
+		udpAddr, err := net.ResolveUDPAddr("udp", addr)
+		if err != nil {
+			return err
+		}
+		_, err = b.udpReply.WriteToUDP(data, udpAddr)
+		return err
+	}
 	var conn net.Conn
 	var err error
 	if b.transport == "tls" {
@@ -399,9 +416,27 @@ type ExitModule struct {
 	// Стримы (туннель): ключ — (sessionID, streamID), см. streamKey.
 	streamsMu sync.Mutex
 	streams   map[uint64]*exitStream
+
+	// IP-in-TRN туннель: TUN+NAT шлюз и карта виртуальных IP клиентов.
+	tunnelExit     bool
+	tunnelTun      string
+	tunnelCIDR     string
+	tunnelExt      string
+	tunnelMu       sync.Mutex
+	tunnelGw       *tunnel.ExitGateway
+	tunnelClients  map[string]*tunnelClient // src IP клиента -> маршрут ответа
+	tunnelSetupErr error
+	tunnelRetryAt  time.Time
 }
 
-func NewExitModule(store *SessionStore, addrMap *AddrMap, pins *PinStore, nodeID uint32, identity *NodeIdentity, targetAddr, transport string) *ExitModule {
+// tunnelClient — маршрут возврата IP-ответов конкретному клиенту туннеля.
+type tunnelClient struct {
+	sessionID uint32
+	route     []byte // копия RouteVector
+	key       []byte // ключ exit-слоя сессии
+}
+
+func NewExitModule(store *SessionStore, addrMap *AddrMap, pins *PinStore, nodeID uint32, identity *NodeIdentity, targetAddr, transport string, tunnelExit bool, tunnelTun, tunnelCIDR, tunnelExt string) *ExitModule {
 	return &ExitModule{
 		moduleCore: moduleCore{
 			role:      RoleExit,
@@ -412,9 +447,14 @@ func NewExitModule(store *SessionStore, addrMap *AddrMap, pins *PinStore, nodeID
 			pins:      pins,
 			transport: transport,
 		},
-		targetAddr: targetAddr,
-		frags:      make(map[uint32]map[byte]map[byte][]byte),
-		streams:    make(map[uint64]*exitStream),
+		targetAddr:    targetAddr,
+		frags:         make(map[uint32]map[byte]map[byte][]byte),
+		streams:       make(map[uint64]*exitStream),
+		tunnelExit:    tunnelExit,
+		tunnelTun:     tunnelTun,
+		tunnelCIDR:    tunnelCIDR,
+		tunnelExt:     tunnelExt,
+		tunnelClients: make(map[string]*tunnelClient),
 	}
 }
 
@@ -468,6 +508,10 @@ func (x *ExitModule) handleData(pkt *Packet) error {
 	plain, err := DecryptLayer(key, pkt.Payload)
 	if err != nil {
 		return err
+	}
+	if pkt.Flags&FlagTunnel != 0 {
+		x.handleTunnel(pkt, plain, key)
+		return nil
 	}
 	if pkt.Flags&FlagStream != 0 {
 		x.handleStream(pkt, plain, key)
@@ -602,6 +646,128 @@ func (x *ExitModule) sendResponse(pkt *Packet, key []byte, resp []byte) {
 		return
 	}
 	log.Printf("[Exit] response (%d bytes) sent back to client", len(resp))
+}
+
+// ---------- IP-in-TRN туннель (VPN) ----------
+
+// handleTunnel принимает вложенный IP-пакет клиента, запоминает маршрут
+// возврата для его виртуального IP и инжектит пакет в TUN-шлюз. Дальше
+// пакет идёт в интернет обычным форвардингом Linux с NAT.
+func (x *ExitModule) handleTunnel(pkt *Packet, plain, key []byte) {
+	if !x.tunnelExit {
+		log.Printf("[Exit/Tunnel] received tunnel packet, but tunnel_exit is disabled")
+		return
+	}
+	tp, err := tunnel.UnmarshalPacket(plain)
+	if err != nil {
+		log.Printf("[Exit/Tunnel] bad tunnel packet: %v", err)
+		return
+	}
+	if tp.Type != tunnel.TypeData {
+		return
+	}
+	if len(tp.Inner) < 20 || tp.Inner[0]>>4 != 4 {
+		log.Printf("[Exit/Tunnel] unsupported inner packet (len=%d)", len(tp.Inner))
+		return
+	}
+	srcIP := net.IP(tp.Inner[12:16]).String()
+	dstIP := net.IP(tp.Inner[16:20]).String()
+
+	x.tunnelMu.Lock()
+	_, known := x.tunnelClients[srcIP]
+	x.tunnelClients[srcIP] = &tunnelClient{
+		sessionID: pkt.SessionID,
+		route:     append([]byte(nil), pkt.RouteVector...),
+		key:       append([]byte(nil), key...),
+	}
+	x.tunnelMu.Unlock()
+	if !known {
+		log.Printf("[Exit/Tunnel] client %s registered (session %d), first target %s", srcIP, pkt.SessionID, dstIP)
+	}
+
+	gw, err := x.ensureTunnelGateway()
+	if err != nil {
+		log.Printf("[Exit/Tunnel] gateway setup failed: %v", err)
+		return
+	}
+	if err := gw.WritePacket(tp.Inner); err != nil {
+		log.Printf("[Exit/Tunnel] inject %s -> %s failed: %v", srcIP, dstIP, err)
+	}
+}
+
+// ensureTunnelGateway лениво поднимает TUN+NAT при первом туннельном
+// пакете (роль exit могла достаться этому узлу уже после старта).
+func (x *ExitModule) ensureTunnelGateway() (*tunnel.ExitGateway, error) {
+	x.tunnelMu.Lock()
+	defer x.tunnelMu.Unlock()
+	if x.tunnelGw != nil {
+		return x.tunnelGw, nil
+	}
+	if time.Now().Before(x.tunnelRetryAt) {
+		return nil, x.tunnelSetupErr
+	}
+	gw := tunnel.NewExitGateway(x.tunnelTun, x.tunnelCIDR, x.tunnelExt)
+	if err := gw.Setup(); err != nil {
+		x.tunnelSetupErr = err
+		x.tunnelRetryAt = time.Now().Add(10 * time.Second)
+		return nil, err
+	}
+	x.tunnelGw = gw
+	go x.tunnelReadLoop(gw)
+	log.Printf("[Exit/Tunnel] gateway up: tun=%s cidr=%s ext=%s", x.tunnelTun, x.tunnelCIDR, x.tunnelExt)
+	return gw, nil
+}
+
+// tunnelReadLoop читает ответы из TUN (из интернета) и отправляет их
+// клиенту, которому принадлежит IP назначения.
+func (x *ExitModule) tunnelReadLoop(gw *tunnel.ExitGateway) {
+	buf := make([]byte, 65535)
+	for {
+		n, err := gw.ReadPacket(buf)
+		if err != nil {
+			log.Printf("[Exit/Tunnel] read from tun: %v", err)
+			return
+		}
+		if n < 20 || buf[0]>>4 != 4 {
+			continue
+		}
+		inner := make([]byte, n)
+		copy(inner, buf[:n])
+		x.sendTunnelReply(inner)
+	}
+}
+
+// sendTunnelReply заворачивает IP-ответ в tunnel.Packet, шифрует ключом
+// exit-слоя и отправляет по сохранённому маршруту обратно клиенту.
+func (x *ExitModule) sendTunnelReply(inner []byte) {
+	dstIP := net.IP(inner[16:20]).String()
+	x.tunnelMu.Lock()
+	cl := x.tunnelClients[dstIP]
+	x.tunnelMu.Unlock()
+	if cl == nil {
+		return // ответ для неизвестного/закрытого клиента
+	}
+	tp := &tunnel.Packet{Type: tunnel.TypeReturn, Proto: tunnel.ProtoIPv4, Inner: inner}
+	enc, err := EncryptLayer(cl.key, tp.Marshal())
+	if err != nil {
+		log.Printf("[Exit/Tunnel] reply encryption failed: %v", err)
+		return
+	}
+	pos := RoutePosition(cl.route, x.nodeID)
+	if pos <= 0 {
+		return
+	}
+	pkt := &Packet{
+		Version:     Version,
+		HopIndex:    byte(pos),
+		TotalHops:   byte(len(cl.route) / 4),
+		Flags:       FlagTunnel | FlagReturn,
+		SessionID:   cl.sessionID,
+		RouteVector: cl.route,
+	}
+	if err := x.forwardPacket(pos-1, pkt, enc, FlagTunnel|FlagReturn); err != nil {
+		log.Printf("[Exit/Tunnel] reply forward failed: %v", err)
+	}
 }
 
 // ---------- Стримы (туннель) ----------
@@ -929,7 +1095,14 @@ func NewUniversalNode(cfg *Config) *UniversalNode {
 
 	entryMod := NewEntryModule(store, addrMap, pins, cfg.NodeID, identity, cfg.Transport)
 	midMod := NewMidModule(store, addrMap, pins, cfg.NodeID, identity, cfg.Transport)
-	exitMod := NewExitModule(store, addrMap, pins, cfg.NodeID, identity, cfg.ExitAddr, cfg.Transport)
+	exitMod := NewExitModule(store, addrMap, pins, cfg.NodeID, identity, cfg.ExitAddr, cfg.Transport,
+		cfg.TunnelExit, cfg.TunnelTun, cfg.TunnelCIDR, cfg.TunnelExt)
+	// Все UDP-ответы и пересылки идут через слушающий сокет узла (его data-порт).
+	if dataConn != nil {
+		entryMod.udpReply = dataConn
+		midMod.udpReply = dataConn
+		exitMod.udpReply = dataConn
+	}
 
 	grpcSrv := grpc.NewServer(grpc.Creds(credentials.NewServerTLSFromCert(&cert)))
 	node := &UniversalNode{
