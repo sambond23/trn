@@ -11,6 +11,7 @@ import (
 	"net"
 	"os"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -769,6 +770,48 @@ func (c *TRNClient) SendTunnelPacket(inner []byte) error {
 // TunnelPackets возвращает канал входящих IP-пакетов из туннеля.
 func (c *TRNClient) TunnelPackets() <-chan []byte {
 	return c.tunnelCh
+}
+
+// BypassIPs возвращает IPv4-адреса узлов сети и якорей (bootstrap/seed),
+// которые VPN-клиент обязан пускать мимо туннеля (в физическую сеть):
+// иначе клиент TRN сам себя загонит в туннель и потеряет связь с сетью.
+func (c *TRNClient) BypassIPs() []string {
+	seen := make(map[string]bool)
+	var out []string
+	addIP := func(ip net.IP) {
+		v4 := ip.To4()
+		if v4 == nil || ip.IsLoopback() {
+			return
+		}
+		s := v4.String()
+		if !seen[s] {
+			seen[s] = true
+			out = append(out, s)
+		}
+	}
+	hosts := make([]string, 0, len(c.bootNodes)+8)
+	if c.registry != nil {
+		for _, n := range c.registry.GetAllNodes() {
+			hosts = append(hosts, n.Address)
+		}
+	}
+	hosts = append(hosts, c.bootNodes...)
+	for _, h := range hosts {
+		if host, _, err := net.SplitHostPort(h); err == nil {
+			h = host
+		}
+		h = strings.Trim(h, "[]")
+		if ip := net.ParseIP(h); ip != nil {
+			addIP(ip)
+			continue
+		}
+		if ips, err := net.LookupIP(h); err == nil {
+			for _, ip := range ips {
+				addIP(ip)
+			}
+		}
+	}
+	return out
 }
 
 // handleStreamMsg маршрутизирует входящее сообщение стрима нужному потоку.

@@ -31,7 +31,7 @@ func main() {
 	selftest := flag.Bool("selftest", false, "проверить реальный IP-пакет: TUN → NAT → интернет → TUN")
 	target := flag.String("target", "1.1.1.1", "адрес для ICMP-проверки шлюза")
 	tunName := flag.String("tun", "trn0", "имя TUN-интерфейса")
-	tunCIDR := flag.String("cidr", "10.0.0.1/24", "адрес/подсеть шлюза")
+	tunCIDR := flag.String("cidr", tunnel.DefaultCIDR, "адрес/подсеть шлюза")
 	ext := flag.String("ext", "ens3", "внешний интерфейс для NAT")
 	flag.Parse()
 
@@ -94,7 +94,7 @@ func main() {
 // runGatewaySelftest инжектит ICMP echo от виртуального клиента 10.0.0.2
 // в TUN и ждёт echo reply из интернета. Проверяет весь путь exit-шлюза.
 func runGatewaySelftest(gw *tunnel.ExitGateway, target string) error {
-	clientIP := net.ParseIP("10.0.0.2").To4()
+	clientIP := net.ParseIP(tunnel.DefaultClientIP).To4()
 	dstIP := net.ParseIP(target).To4()
 	if clientIP == nil || dstIP == nil {
 		return fmt.Errorf("bad addresses (client=%v target=%q)", clientIP, target)

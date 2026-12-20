@@ -1,0 +1,386 @@
+//go:build windows && amd64
+
+// Package vpn — десктопный VPN-режим TRN: Wintun TUN + IP-in-TRN туннель.
+//
+// Всё, что ОС делает с обычным сетевым интерфейсом, попадает в Wintun:
+//   - приложение (браузер, игра, консоль) шлёт IP-пакет;
+//   - ОС маршрутизирует его в TUN-адаптер "TRN" (default route);
+//   - мы читаем пакет из Wintun и отправляем через TRN (SendTunnelPacket);
+//   - exit-шлюз выпускает его в интернет и возвращает ответ;
+//   - ответ приходит из TRN, и мы пишем его обратно в Wintun.
+//
+// Никаких SOCKS5 и ручных настроек прокси: пользователь просто запускает
+// trn --vpn от имени администратора.
+package vpn
+
+import (
+	"context"
+	_ "embed"
+	"errors"
+	"fmt"
+	"log"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"golang.org/x/sys/windows"
+	"golang.zx2c4.com/wintun"
+
+	"trn/internal"
+	"trn/internal/tunnel"
+)
+
+//go:embed wintun_amd64.dll
+var wintunDLL []byte
+
+const (
+	AdapterName = "TRN"                  // имя TUN-адаптера в Windows
+	TunnelType  = "TRN"                  // тип туннеля Wintun
+	ClientIP    = tunnel.DefaultClientIP // виртуальный IP клиента (подсеть шлюза 10.200.0.0/24)
+	ClientMask  = "255.255.255.0"        //
+	DefaultDNS  = "1.1.1.1"              // DNS, уходящий через туннель
+	RingSize    = 0x800000               // 8 МиБ ring-буфер Wintun
+)
+
+// Options — настройки VPN-режима.
+type Options struct {
+	DNS string // DNS-сервер, выдаваемый TUN-интерфейсу (пусто = 1.1.1.1)
+}
+
+// Vpn — активная VPN-сессия (Wintun + маршруты + насосы пакетов).
+type Vpn struct {
+	cli  *internal.TRNClient
+	opts Options
+
+	adapter *wintun.Adapter
+	session wintun.Session
+
+	adapterOpened  bool
+	sessionStarted bool
+	tunIndex       int
+
+	// Физический маршрут по умолчанию (выясняется до смены маршрутов).
+	physIndex   int
+	physGateway string
+	physHasIPv6 bool
+
+	defaultRouteAdded bool
+	ipv6Sink          bool
+	bypassIPs         []string
+
+	txFirst sync.Once
+	rxFirst sync.Once
+}
+
+// Start поднимает VPN: Wintun-адаптер, маршруты, насосы пакетов. Блокируется
+// до отмены ctx, после чего восстанавливает маршруты и удаляет адаптер.
+func Start(ctx context.Context, cli *internal.TRNClient, opts Options) error {
+	if opts.DNS == "" {
+		opts.DNS = DefaultDNS
+	}
+	v := &Vpn{cli: cli, opts: opts}
+	if err := v.init(); err != nil {
+		v.Cleanup()
+		return err
+	}
+	go v.pumpOut(ctx)
+	go v.pumpIn(ctx)
+	if err := v.addRoutes(); err != nil {
+		v.Cleanup()
+		return err
+	}
+	log.Printf("[VPN] ПОДКЛЮЧЕНО: весь IPv4-трафик системы идёт через TRN (TUN %s, IP %s, DNS %s)",
+		AdapterName, ClientIP, opts.DNS)
+	log.Printf("[VPN] мимо туннеля (напрямую): адреса узлов TRN %v", v.bypassIPs)
+	<-ctx.Done()
+	log.Printf("[VPN] отключение, восстанавливаю маршруты...")
+	v.Cleanup()
+	return nil
+}
+
+// init проверяет права, готовит wintun.dll, создаёт адаптер и настраивает IP.
+func (v *Vpn) init() error {
+	if !windows.GetCurrentProcessToken().IsElevated() {
+		return errors.New("VPN-режим требует прав администратора: запустите trn от имени администратора (UAC)")
+	}
+	if err := ensureWintunDLL(); err != nil {
+		return err
+	}
+	log.Printf("[VPN] wintun.dll %s, драйвер 0x%x", wintun.Version(), runningDriverVersion())
+
+	// Физический default route надо запомнить ДО добавления маршрутов в TUN.
+	idx, gw, err := physicalDefaultRoute()
+	if err != nil {
+		return fmt.Errorf("не удалось определить физический маршрут по умолчанию: %w", err)
+	}
+	v.physIndex, v.physGateway = idx, gw
+	v.physHasIPv6 = hasPhysicalIPv6()
+	log.Printf("[VPN] физический шлюз: ifIndex=%d gateway=%s, IPv6-маршрут: %v", idx, gw, v.physHasIPv6)
+
+	// Адаптер: создать новый или переиспользовать оставшийся от прошлого запуска.
+	adapter, err := wintun.CreateAdapter(AdapterName, TunnelType, nil)
+	if err != nil {
+		if a2, err2 := wintun.OpenAdapter(AdapterName); err2 == nil {
+			log.Printf("[VPN] переиспользую существующий адаптер %q", AdapterName)
+			adapter = a2
+		} else {
+			return fmt.Errorf("создать Wintun-адаптер %q: %v (OpenAdapter: %v)", AdapterName, err, err2)
+		}
+	}
+	v.adapter = adapter
+	v.adapterOpened = true
+
+	session, err := adapter.StartSession(RingSize)
+	if err != nil {
+		return fmt.Errorf("запустить сессию Wintun: %w", err)
+	}
+	v.session = session
+	v.sessionStarted = true
+
+	// Адаптер появляется в системе не мгновенно — ждём его ifIndex.
+	for i := 0; i < 20; i++ {
+		if idx, err := adapterIfIndex(); err == nil && idx > 0 {
+			v.tunIndex = idx
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if v.tunIndex == 0 {
+		return fmt.Errorf("не найден сетевой интерфейс %q после создания адаптера", AdapterName)
+	}
+	log.Printf("[VPN] Wintun-адаптер %q создан, ifIndex=%d", AdapterName, v.tunIndex)
+	return v.configureInterface()
+}
+
+// configureInterface задаёт IP, MTU, метрику и DNS на TUN-адаптере.
+func (v *Vpn) configureInterface() error {
+	// IP-адрес клиента в туннельной подсети (шлюз 10.200.0.1 — на exit-сервере).
+	if err := runCmd("netsh", "interface", "ipv4", "set", "address",
+		"name="+AdapterName, "source=static", "address="+ClientIP, "mask="+ClientMask, "gateway=none"); err != nil {
+		return fmt.Errorf("назначить IP %s: %w", ClientIP, err)
+	}
+	// MTU 1280: внешний пакет влазит в UDP 1500 с запасом на 3 слоя шифрования.
+	if err := runCmd("netsh", "interface", "ipv4", "set", "subinterface",
+		"interface="+AdapterName, "mtu=1280", "store=active"); err != nil {
+		log.Printf("[VPN] предупреждение: MTU не установлен: %v", err)
+	}
+	// Низкая метрика интерфейса, чтобы default route через TUN победил физический.
+	if err := runCmd("netsh", "interface", "ipv4", "set", "interface",
+		"interface="+AdapterName, "metric=1"); err != nil {
+		log.Printf("[VPN] предупреждение: метрика интерфейса не установлена: %v", err)
+	}
+	if v.opts.DNS != "" {
+		if err := runCmd("netsh", "interface", "ipv4", "set", "dnsservers",
+			"name="+AdapterName, "source=static", "address="+v.opts.DNS, "register=primary", "validate=no"); err != nil {
+			log.Printf("[VPN] предупреждение: DNS не установлен: %v", err)
+		}
+	}
+	return nil
+}
+
+// addRoutes добавляет bypass-маршруты до узлов TRN и default route в TUN.
+func (v *Vpn) addRoutes() error {
+	// 1) Узлы TRN (seed/entry/mid/exit) — напрямую через физический шлюз.
+	for _, ip := range v.cli.BypassIPs() {
+		if err := runCmd("route", "add", ip, "mask", "255.255.255.255",
+			v.physGateway, "metric", "1", "if", strconv.Itoa(v.physIndex)); err != nil {
+			log.Printf("[VPN] предупреждение: bypass-маршрут %s: %v", ip, err)
+			continue
+		}
+		v.bypassIPs = append(v.bypassIPs, ip)
+	}
+	// 2) Default route — в TUN (весь остальной IPv4-трафик).
+	if err := runCmd("netsh", "interface", "ipv4", "add", "route",
+		"prefix=0.0.0.0/0", "interface="+AdapterName, "metric=1", "store=active"); err != nil {
+		return fmt.Errorf("default route через %s: %w", AdapterName, err)
+	}
+	v.defaultRouteAdded = true
+	// 3) IPv6: если у физической сети есть IPv6, уводим ::/0 в TUN (пакеты
+	//    дропаются в pumpOut) — иначе браузер ходил бы по IPv6 мимо VPN.
+	if v.physHasIPv6 {
+		if err := runCmd("netsh", "interface", "ipv6", "add", "route",
+			"prefix=::/0", "interface="+AdapterName, "metric=1", "store=active"); err != nil {
+			log.Printf("[VPN] предупреждение: IPv6 sink-маршрут не добавлен: %v", err)
+		} else {
+			v.ipv6Sink = true
+		}
+	}
+	_ = runCmd("ipconfig", "/flushdns")
+	return nil
+}
+
+// Cleanup снимает маршруты, завершает сессию и закрывает адаптер. Идемпотентен.
+func (v *Vpn) Cleanup() {
+	if v.defaultRouteAdded {
+		_ = runCmd("netsh", "interface", "ipv4", "delete", "route",
+			"prefix=0.0.0.0/0", "interface="+AdapterName, "store=active")
+		v.defaultRouteAdded = false
+	}
+	for _, ip := range v.bypassIPs {
+		_ = runCmd("route", "delete", ip, "mask", "255.255.255.255")
+	}
+	v.bypassIPs = nil
+	if v.ipv6Sink {
+		_ = runCmd("netsh", "interface", "ipv6", "delete", "route",
+			"prefix=::/0", "interface="+AdapterName, "store=active")
+		v.ipv6Sink = false
+	}
+	if v.sessionStarted {
+		v.session.End()
+		v.sessionStarted = false
+	}
+	if v.adapterOpened {
+		if err := v.adapter.Close(); err != nil {
+			log.Printf("[VPN] закрытие адаптера: %v", err)
+		}
+		v.adapterOpened = false
+	}
+	_ = runCmd("ipconfig", "/flushdns")
+}
+
+// pumpOut читает IP-пакеты из TUN (от приложений) и шлёт их через TRN.
+func (v *Vpn) pumpOut(ctx context.Context) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		default:
+		}
+		pkt, err := v.session.ReceivePacket()
+		if err != nil {
+			if err == windows.ERROR_NO_MORE_ITEMS {
+				// Кольцо пусто — ждём пакет (с таймаутом, чтобы заметить отмену).
+				windows.WaitForSingleObject(v.session.ReadWaitEvent(), 200)
+				continue
+			}
+			if err == windows.ERROR_HANDLE_EOF || err == windows.ERROR_INVALID_HANDLE {
+				return
+			}
+			log.Printf("[VPN] чтение из TUN: %v", err)
+			time.Sleep(50 * time.Millisecond)
+			continue
+		}
+		// Копия обязательна: после Release буфер принадлежит Wintun.
+		ip := make([]byte, len(pkt))
+		copy(ip, pkt)
+		v.session.ReleaseReceivePacket(pkt)
+		if len(ip) < 20 || ip[0]>>4 != 4 {
+			continue // IPv6 и мусор не туннелируем (IPv6 уведён в TUN и дропается)
+		}
+		if err := v.cli.SendTunnelPacket(ip); err != nil {
+			log.Printf("[VPN] отправка пакета в TRN: %v", err)
+			continue
+		}
+		v.txFirst.Do(func() {
+			log.Printf("[VPN] первый IP-пакет ушёл в туннель TRN (%d байт)", len(ip))
+		})
+	}
+}
+
+// pumpIn читает IP-пакеты из TRN (ответы exit-шлюза) и пишет их в TUN.
+func (v *Vpn) pumpIn(ctx context.Context) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case pkt := <-v.cli.TunnelPackets():
+			if len(pkt) == 0 || len(pkt) > wintun.PacketSizeMax {
+				continue
+			}
+			out, err := v.session.AllocateSendPacket(len(pkt))
+			if err != nil {
+				// Кольцо Wintun переполнено — дроп; вложенный TCP ретранслирует.
+				continue
+			}
+			copy(out, pkt)
+			v.session.SendPacket(out)
+			v.rxFirst.Do(func() {
+				log.Printf("[VPN] первый IP-пакет пришёл из туннеля TRN (%d байт)", len(pkt))
+			})
+		}
+	}
+}
+
+// ---------- Вспомогательные функции Windows ----------
+
+// ensureWintunDLL кладёт вшитую в бинарник wintun.dll рядом с exe: Wintun
+// ищет DLL в каталоге приложения (LOAD_LIBRARY_SEARCH_APPLICATION_DIR).
+func ensureWintunDLL() error {
+	exe, err := os.Executable()
+	if err != nil {
+		return fmt.Errorf("путь к exe: %w", err)
+	}
+	dllPath := filepath.Join(filepath.Dir(exe), "wintun.dll")
+	if data, err := os.ReadFile(dllPath); err == nil && len(data) == len(wintunDLL) {
+		return nil // уже рядом
+	}
+	if err := os.WriteFile(dllPath, wintunDLL, 0o644); err != nil {
+		return fmt.Errorf("записать wintun.dll рядом с exe (%s): %w — запустите trn из папки с правами на запись", dllPath, err)
+	}
+	return nil
+}
+
+func runningDriverVersion() uint32 {
+	v, err := wintun.RunningVersion()
+	if err != nil {
+		return 0
+	}
+	return v
+}
+
+// physicalDefaultRoute находит физический маршрут по умолчанию (не TRN):
+// ifIndex и шлюз. Использует PowerShell (Get-NetRoute).
+func physicalDefaultRoute() (int, string, error) {
+	const script = `$r = Get-NetRoute -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue | Where-Object { $_.NextHop -ne '0.0.0.0' -and $_.InterfaceAlias -ne 'TRN' } | Sort-Object RouteMetric | Select-Object -First 1; if ($r) { "$($r.ifIndex)|$($r.NextHop)" }`
+	out, err := ps(script)
+	if err != nil {
+		return 0, "", err
+	}
+	parts := strings.Split(strings.TrimSpace(out), "|")
+	if len(parts) != 2 {
+		return 0, "", fmt.Errorf("неожиданный ответ: %q", out)
+	}
+	idx, err := strconv.Atoi(parts[0])
+	if err != nil {
+		return 0, "", fmt.Errorf("ifIndex %q: %w", parts[0], err)
+	}
+	return idx, parts[1], nil
+}
+
+// hasPhysicalIPv6 сообщает, есть ли в системе физический IPv6 default route.
+func hasPhysicalIPv6() bool {
+	const script = `Get-NetRoute -DestinationPrefix '::/0' -ErrorAction SilentlyContinue | Where-Object { $_.InterfaceAlias -ne 'TRN' -and $_.NextHop -ne '::' } | Select-Object -First 1 | ForEach-Object { $_.ifIndex }`
+	out, err := ps(script)
+	return err == nil && strings.TrimSpace(out) != ""
+}
+
+// adapterIfIndex возвращает ifIndex интерфейса с именем AdapterName.
+func adapterIfIndex() (int, error) {
+	out, err := ps(`$a = Get-NetAdapter -Name '` + AdapterName + `' -ErrorAction SilentlyContinue | Select-Object -First 1; if ($a) { $a.ifIndex }`)
+	if err != nil {
+		return 0, err
+	}
+	return strconv.Atoi(strings.TrimSpace(out))
+}
+
+func ps(script string) (string, error) {
+	cmd := exec.Command("powershell", "-NoProfile", "-NonInteractive", "-Command", script)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return "", fmt.Errorf("powershell: %w: %s", err, strings.TrimSpace(string(out)))
+	}
+	return string(out), nil
+}
+
+func runCmd(name string, args ...string) error {
+	cmd := exec.Command(name, args...)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("%s %s: %w (%s)", name, strings.Join(args, " "), err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}

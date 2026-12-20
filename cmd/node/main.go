@@ -41,10 +41,16 @@ func main() {
 	socks5Selftest := flag.Bool("socks5-selftest", false, "самопроверка SOCKS5→TRN моста: HTTP GET через мост в интернет")
 	socks5Addr := flag.String("socks5", "", "постоянный SOCKS5→TRN прокси на указанном адресе (напр. 127.0.0.1:1080) — трафик приложений через TRN")
 	tunnelIPSelftest := flag.Bool("tunnel-ip-selftest", false, "самопроверка IP-in-TRN туннеля: ICMP-пакет через TRN → exit TUN+NAT → интернет")
+	vpnMode := flag.Bool("vpn", false, "VPN-режим (Windows x64): весь трафик системы через TRN (Wintun TUN); нужны права администратора")
+	vpnDuration := flag.Duration("vpn-duration", 0, "длительность VPN-сессии (0 = до Ctrl+C); удобно для автотестов")
 	flag.Parse()
 
 	cfg := loadConfig(*configPath)
 
+	if *vpnMode {
+		runVPN(cfg, *vpnDuration)
+		return
+	}
 	if *tunnelIPSelftest {
 		runTunnelIPSelftest()
 		return

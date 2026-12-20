@@ -10,7 +10,7 @@ package tunnel
 // и возвращает ответы обратно в туннель.
 type ExitGateway struct {
 	TunName  string // имя TUN-интерфейса (напр. "trn0")
-	TunCIDR  string // подсеть шлюза (напр. "10.0.0.1/24")
+	TunCIDR  string // подсеть шлюза (напр. tunnel.DefaultCIDR = "10.200.0.1/24")
 	ExtIface string // внешний интерфейс для NAT; пусто = определить по default route
 
 	state gatewayState

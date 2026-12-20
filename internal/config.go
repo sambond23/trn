@@ -7,6 +7,8 @@ import (
 	"time"
 
 	"gopkg.in/yaml.v3"
+
+	"trn/internal/tunnel"
 )
 
 type Config struct {
@@ -30,7 +32,7 @@ type Config struct {
 	// IP-in-TRN туннель (VPN): exit-сторона — TUN + NAT в интернет.
 	TunnelExit  bool   `yaml:"tunnel_exit"`  // этот узел обслуживает IP-туннель (TUN+NAT, требует root)
 	TunnelTun   string `yaml:"tunnel_tun"`   // имя TUN-интерфейса (деф. trn0)
-	TunnelCIDR  string `yaml:"tunnel_cidr"`  // подсеть шлюза (деф. 10.0.0.1/24)
+	TunnelCIDR  string `yaml:"tunnel_cidr"`  // подсеть шлюза (деф. tunnel.DefaultCIDR = 10.200.0.1/24)
 	TunnelExt   string `yaml:"tunnel_ext"`   // внешний интерфейс NAT (пусто = по default route)
 	InitialRole string `yaml:"initial_role"` // "entry"/"mid"/"exit" вручную; пусто = авто после кворума
 	KeyRotation string `yaml:"key_rotation"` // период ротации ключей ("24h", "0" — выключить)
@@ -79,7 +81,7 @@ func LoadConfig(path string) (*Config, error) {
 		cfg.TunnelTun = "trn0"
 	}
 	if cfg.TunnelCIDR == "" {
-		cfg.TunnelCIDR = "10.0.0.1/24"
+		cfg.TunnelCIDR = tunnel.DefaultCIDR
 	}
 	if cfg.BridgePort == nil {
 		p := DefaultBridgePort

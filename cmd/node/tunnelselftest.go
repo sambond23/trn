@@ -28,7 +28,7 @@ func runTunnelIPSelftest() {
 	}
 	log.Printf("[TunnelIP] exit node %d selected", exitID)
 
-	clientIP := net.ParseIP("10.0.0.2").To4()
+	clientIP := net.ParseIP(tunnel.DefaultClientIP).To4()
 	targetIP := net.ParseIP("1.1.1.1").To4()
 	const attempts = 3
 	for attempt := 1; attempt <= attempts; attempt++ {
