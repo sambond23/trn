@@ -3,12 +3,14 @@ package main
 import (
 	"context"
 	"log"
+	"net"
 	"os"
 	"os/signal"
 	"syscall"
 	"time"
 
 	"trn/internal"
+	"trn/internal/tunnel"
 	"trn/internal/vpn"
 )
 
@@ -17,6 +19,9 @@ import (
 // браузер/приложения уже в сети TRN. duration > 0 — сессия завершится сама
 // (для автотестов); иначе — до Ctrl+C.
 func runVPN(cfg *internal.Config, duration time.Duration) {
+	if err := vpn.EnsureElevated(); err != nil {
+		log.Fatalf("[VPN] %v", err)
+	}
 	cli := internal.NewTRNClient(cfg)
 	if err := cli.Connect(); err != nil {
 		log.Fatalf("[VPN] connect: %v", err)
@@ -24,6 +29,11 @@ func runVPN(cfg *internal.Config, duration time.Duration) {
 	if _, err := cli.SelectExit(""); err != nil {
 		log.Fatalf("[VPN] exit select: %v", err)
 	}
+	// Проба туннеля ДО подъёма адаптера: один ICMP-пакет проходит
+	// client → TRN (entry→mid→exit) → TUN → NAT → 1.1.1.1 → обратно.
+	// Заодно exit-шлюз лениво поднимается раньше, чем пойдёт реальный
+	// трафик из TUN. Пакеты проб чистит pumpIn уже после старта VPN.
+	probeTunnel(cli)
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	if duration > 0 {
@@ -36,4 +46,29 @@ func runVPN(cfg *internal.Config, duration time.Duration) {
 		log.Fatalf("[VPN] %v", err)
 	}
 	log.Printf("[VPN] отключено, маршруты восстановлены")
+}
+
+// probeTunnel шлёт ICMP echo от виртуального IP клиента через TRN и ждёт
+// ответа; сообщает, работает ли IP-туннель, до начала захвата маршрутов.
+func probeTunnel(cli *internal.TRNClient) {
+	clientIP := net.ParseIP(tunnel.DefaultClientIP).To4()
+	targetIP := net.ParseIP("1.1.1.1").To4()
+	inner := tunnel.BuildICMPEcho(clientIP, targetIP, 0x7a01, 1, []byte("trn-vpn-probe"))
+	if err := cli.SendTunnelPacket(inner); err != nil {
+		log.Printf("[VPN] probe: send failed: %v", err)
+		return
+	}
+	deadline := time.After(6 * time.Second)
+	for {
+		select {
+		case pkt := <-cli.TunnelPackets():
+			if ok, _, _ := tunnel.IsICMPEchoReply(pkt, targetIP, clientIP); ok {
+				log.Printf("[VPN] probe: ICMP-пакет прошёл TRN туда и обратно — туннель работает")
+				return
+			}
+		case <-deadline:
+			log.Printf("[VPN] probe: НЕТ ответа за 6 секунд — проверьте exit-узлы (tunnel_exit)")
+			return
+		}
+	}
 }

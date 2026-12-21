@@ -20,3 +20,7 @@ type Options struct {
 func Start(ctx context.Context, cli *internal.TRNClient, opts Options) error {
 	return errors.New("VPN-режим (Wintun TUN) пока реализован только для Windows x64")
 }
+
+// EnsureElevated на платформах без Wintun ничего не проверяет
+// (Start всё равно вернёт ошибку несовместимости).
+func EnsureElevated() error { return nil }

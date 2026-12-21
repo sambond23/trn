@@ -104,8 +104,8 @@ func Start(ctx context.Context, cli *internal.TRNClient, opts Options) error {
 
 // init проверяет права, готовит wintun.dll, создаёт адаптер и настраивает IP.
 func (v *Vpn) init() error {
-	if !windows.GetCurrentProcessToken().IsElevated() {
-		return errors.New("VPN-режим требует прав администратора: запустите trn от имени администратора (UAC)")
+	if err := EnsureElevated(); err != nil {
+		return err
 	}
 	if err := ensureWintunDLL(); err != nil {
 		return err
@@ -306,6 +306,15 @@ func (v *Vpn) pumpIn(ctx context.Context) {
 }
 
 // ---------- Вспомогательные функции Windows ----------
+
+// EnsureElevated проверяет права администратора: без них Wintun (создание
+// адаптера, маршруты, netsh) не сможет работать.
+func EnsureElevated() error {
+	if !windows.GetCurrentProcessToken().IsElevated() {
+		return errors.New("VPN-режим требует прав администратора: запустите trn от имени администратора (UAC)")
+	}
+	return nil
+}
 
 // ensureWintunDLL кладёт вшитую в бинарник wintun.dll рядом с exe: Wintun
 // ищет DLL в каталоге приложения (LOAD_LIBRARY_SEARCH_APPLICATION_DIR).

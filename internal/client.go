@@ -485,12 +485,18 @@ func (c *TRNClient) SendData(data []byte) error {
 }
 
 // dropStaleSession сбрасывает сессию, если её путь, вероятно, мёртв:
+//   - если ответы недавно приходили — путь живой, сессию НЕ рвём (реестр
+//     может отставать от реальности: пропуск gossip не должен рвать
+//     долгосрочную VPN-сессию с активным трафиком);
 //   - exit сессии отсутствует, сменил роль или его запись устарела;
 //   - с момента последней отправки давно (> responseGrace) и ответа так и не было.
 func (c *TRNClient) dropStaleSession() {
 	sess := c.getSession()
 	if sess == nil || len(sess.RouteNodes) == 0 {
 		return
+	}
+	if time.Since(time.Unix(0, c.lastResponseTime.Load())) <= responseGrace {
+		return // путь живой: трафик ходит в обе стороны
 	}
 	exitID := sess.RouteNodes[len(sess.RouteNodes)-1]
 	if n, ok := c.registry.GetNode(exitID); !ok ||

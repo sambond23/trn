@@ -434,7 +434,15 @@ type tunnelClient struct {
 	sessionID uint32
 	route     []byte // копия RouteVector
 	key       []byte // ключ exit-слоя сессии
+	lastSeen  time.Time
 }
+
+// tunnelClientTTL — сколько хранить маршрут возврата без пакетов от клиента.
+// После обрыва клиента его NAT-потоки (ESTABLISHED в conntrack живёт до
+// 5 суток) продолжают доставлять ответы в TUN; без TTL мёртвая запись вечно
+// генерирует бесполезный трафик через сеть до entry-узла. Реальный клиент
+// обновляет lastSeen каждым своим пакетом (ACK, DNS и т.п.).
+const tunnelClientTTL = 10 * time.Minute
 
 func NewExitModule(store *SessionStore, addrMap *AddrMap, pins *PinStore, nodeID uint32, identity *NodeIdentity, targetAddr, transport string, tunnelExit bool, tunnelTun, tunnelCIDR, tunnelExt string) *ExitModule {
 	return &ExitModule{
@@ -679,6 +687,7 @@ func (x *ExitModule) handleTunnel(pkt *Packet, plain, key []byte) {
 		sessionID: pkt.SessionID,
 		route:     append([]byte(nil), pkt.RouteVector...),
 		key:       append([]byte(nil), key...),
+		lastSeen:  time.Now(),
 	}
 	x.tunnelMu.Unlock()
 	if !known {
@@ -743,6 +752,14 @@ func (x *ExitModule) sendTunnelReply(inner []byte) {
 	dstIP := net.IP(inner[16:20]).String()
 	x.tunnelMu.Lock()
 	cl := x.tunnelClients[dstIP]
+	if cl != nil && time.Since(cl.lastSeen) > tunnelClientTTL {
+		// Клиент молчит > TTL: его процесс мёртв, а NAT-потоки ещё живут
+		// в conntrack. Удаляем маршрут возврата, чтобы не слать мусор
+		// в мёртвую сессию через всю сеть.
+		delete(x.tunnelClients, dstIP)
+		cl = nil
+		log.Printf("[Exit/Tunnel] expired client %s removed (no packets for %s)", dstIP, tunnelClientTTL)
+	}
 	x.tunnelMu.Unlock()
 	if cl == nil {
 		return // ответ для неизвестного/закрытого клиента
