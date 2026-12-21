@@ -25,7 +25,9 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
+	"unsafe"
 
 	"golang.org/x/sys/windows"
 	"golang.zx2c4.com/wintun"
@@ -87,6 +89,10 @@ func Start(ctx context.Context, cli *internal.TRNClient, opts Options) error {
 		v.Cleanup()
 		return err
 	}
+	// Закрытие окна консоли убивает процесс без сигнала (CTRL_CLOSE_EVENT):
+	// маршруты остались бы указывать на мёртвый адаптер и интернет бы лёг.
+	// Ловим событие и восстанавливаем сеть сами.
+	setCloseHandler(v.Cleanup)
 	go v.pumpOut(ctx)
 	go v.pumpIn(ctx)
 	if err := v.addRoutes(); err != nil {
@@ -314,6 +320,55 @@ func EnsureElevated() error {
 		return errors.New("VPN-режим требует прав администратора: запустите trn от имени администратора (UAC)")
 	}
 	return nil
+}
+
+// RelaunchElevated перезапускает текущий процесс с правами администратора
+// через UAC (ShellExecuteW "runas"). Используется, когда --vpn запущен без
+// прав: пользователь видит стандартное окно подтверждения, а сессия
+// TRN работает в новом окне консоли. args — аргументы исходного запуска.
+func RelaunchElevated(args []string) error {
+	exe, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	params := strings.Join(args, " ")
+	verb, _ := windows.UTF16PtrFromString("runas")
+	filePtr, _ := windows.UTF16PtrFromString(exe)
+	paramsPtr, _ := windows.UTF16PtrFromString(params)
+	proc := windows.NewLazySystemDLL("shell32.dll").NewProc("ShellExecuteW")
+	r1, _, _ := proc.Call(
+		0, // hwnd: новое окно
+		uintptr(unsafe.Pointer(verb)),
+		uintptr(unsafe.Pointer(filePtr)),
+		uintptr(unsafe.Pointer(paramsPtr)),
+		0, // рабочая папка = текущая
+		1, // SW_SHOWNORMAL
+	)
+	// ShellExecuteW: запуск удался, если r1 > 32. Его lastErr ненадёжен
+	// (бывает установлен даже при успехе), поэтому err не проверяем.
+	if r1 <= 32 {
+		return fmt.Errorf("повышение прав отклонено или недоступно (ShellExecuteW код %d)", r1)
+	}
+	return nil
+}
+
+// setCloseHandler выполняет fn при закрытии окна консоли / выключении
+// системы (CTRL_CLOSE_EVENT=2, CTRL_SHUTDOWN_EVENT=6). Вызов блокирует
+// закрытие окна до завершения отката маршрутов.
+func setCloseHandler(fn func()) {
+	const (
+		ctrlCloseEvent    = 2
+		ctrlShutdownEvent = 6
+	)
+	cb := syscall.NewCallback(func(ctrl uint32) uintptr {
+		if ctrl == ctrlCloseEvent || ctrl == ctrlShutdownEvent {
+			fn()
+			os.Exit(0)
+		}
+		return 0
+	})
+	proc := windows.NewLazySystemDLL("kernel32.dll").NewProc("SetConsoleCtrlHandler")
+	proc.Call(cb, 1)
 }
 
 // ensureWintunDLL кладёт вшитую в бинарник wintun.dll рядом с exe: Wintun

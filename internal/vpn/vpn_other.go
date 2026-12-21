@@ -24,3 +24,8 @@ func Start(ctx context.Context, cli *internal.TRNClient, opts Options) error {
 // EnsureElevated на платформах без Wintun ничего не проверяет
 // (Start всё равно вернёт ошибку несовместимости).
 func EnsureElevated() error { return nil }
+
+// RelaunchElevated на платформах без Wintun не поддерживается.
+func RelaunchElevated(args []string) error {
+	return errors.New("самоэлевация доступна только на Windows x64")
+}

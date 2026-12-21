@@ -20,7 +20,13 @@ import (
 // (для автотестов); иначе — до Ctrl+C.
 func runVPN(cfg *internal.Config, duration time.Duration) {
 	if err := vpn.EnsureElevated(); err != nil {
-		log.Fatalf("[VPN] %v", err)
+		// Без прав администратора — просим UAC и перезапускаемся сами:
+		// пользователь просто запускает trn.exe --vpn из любой консоли.
+		if rerr := vpn.RelaunchElevated(os.Args[1:]); rerr != nil {
+			log.Fatalf("[VPN] %v; автозапуск с правами не удался: %v", err, rerr)
+		}
+		log.Printf("[VPN] права получены: VPN-сессия работает в новом окне; закрыть окно (или Ctrl+C) = отключиться")
+		return
 	}
 	cli := internal.NewTRNClient(cfg)
 	if err := cli.Connect(); err != nil {
