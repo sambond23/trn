@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -46,6 +47,11 @@ const (
 	ClientMask  = "255.255.255.0"        //
 	DefaultDNS  = "1.1.1.1"              // DNS, уходящий через туннель
 	RingSize    = 0x800000               // 8 МиБ ring-буфер Wintun
+
+	// keepAliveInterval — период служебного ICMP-пакета через туннель:
+	// узлы продлевают TTL сессии (скользящий TTL), пока VPN включён,
+	// даже при простое. Заведомо меньше SessionTTL (1 час).
+	keepAliveInterval = 20 * time.Minute
 )
 
 // Options — настройки VPN-режима.
@@ -95,6 +101,7 @@ func Start(ctx context.Context, cli *internal.TRNClient, opts Options) error {
 	setCloseHandler(v.Cleanup)
 	go v.pumpOut(ctx)
 	go v.pumpIn(ctx)
+	go v.pumpKeepAlive(ctx)
 	if err := v.addRoutes(); err != nil {
 		v.Cleanup()
 		return err
@@ -307,6 +314,41 @@ func (v *Vpn) pumpIn(ctx context.Context) {
 			v.rxFirst.Do(func() {
 				log.Printf("[VPN] первый IP-пакет пришёл из туннеля TRN (%d байт)", len(pkt))
 			})
+		}
+	}
+}
+
+// pumpKeepAlive держит сессию туннеля в тепле: раз в keepAliveInterval шлёт
+// через TRN служебный ICMP-пакет к exit-шлюзу (fire-and-forget). Узлы при
+// получении продлевают TTL сессии (скользящий TTL в SessionStore.Get), поэтому
+// сессия не протухает, пока VPN включён (даже при простое). Ответ (echo reply
+// от шлюза) потребляется pumpIn и игнорируется ОС. Отправка идёт через
+// sendFlagged (сериализован setupMu, immutable-снимок сессии) — безопасно
+// параллельно с pumpOut.
+func (v *Vpn) pumpKeepAlive(ctx context.Context) {
+	gwIP, _, err := net.ParseCIDR(tunnel.DefaultCIDR) // exit-шлюз (10.200.0.1)
+	if err != nil {
+		log.Printf("[VPN] keepalive: плохой CIDR шлюза %q: %v", tunnel.DefaultCIDR, err)
+		return
+	}
+	gw := gwIP.To4()
+	src := net.ParseIP(ClientIP).To4()
+	if gw == nil || src == nil {
+		return
+	}
+	ticker := time.NewTicker(keepAliveInterval)
+	defer ticker.Stop()
+	var seq uint16
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			seq++
+			inner := tunnel.BuildICMPEcho(src, gw, 0x7a02, seq, []byte("trn-keepalive"))
+			if err := v.cli.SendTunnelPacket(inner); err != nil {
+				log.Printf("[VPN] keepalive: ошибка отправки: %v", err)
+			}
 		}
 	}
 }

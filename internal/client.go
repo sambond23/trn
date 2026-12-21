@@ -484,12 +484,16 @@ func (c *TRNClient) SendData(data []byte) error {
 	return err
 }
 
-// dropStaleSession сбрасывает сессию, если её путь, вероятно, мёртв:
-//   - если ответы недавно приходили — путь живой, сессию НЕ рвём (реестр
-//     может отставать от реальности: пропуск gossip не должен рвать
-//     долгосрочную VPN-сессию с активным трафиком);
-//   - exit сессии отсутствует, сменил роль или его запись устарела;
-//   - с момента последней отправки давно (> responseGrace) и ответа так и не было.
+// dropStaleSession сбрасывает сессию только когда путь реально мёртв:
+//   - если ответы недавно приходили — путь живой, сессию НЕ рвём;
+//   - отправляли давно (> responseGrace), а ответа так и не было — путь
+//     мёртв, при следующей отправке пересоздадим сессию (со свежим реестром
+//     и свежим exit).
+//
+// Реестр узла намеренно НЕ проверяем: LastSeen exit-узла у простаивающего
+// клиента устаревает (gossip приходит не всегда) и ложно «убивал» рабочую
+// сессию раз в час. Мёртвый путь надёжно детектится по отсутствию ответа на
+// реально отправленные пакеты, а не по отставшим записям реестра.
 func (c *TRNClient) dropStaleSession() {
 	sess := c.getSession()
 	if sess == nil || len(sess.RouteNodes) == 0 {
@@ -497,13 +501,6 @@ func (c *TRNClient) dropStaleSession() {
 	}
 	if time.Since(time.Unix(0, c.lastResponseTime.Load())) <= responseGrace {
 		return // путь живой: трафик ходит в обе стороны
-	}
-	exitID := sess.RouteNodes[len(sess.RouteNodes)-1]
-	if n, ok := c.registry.GetNode(exitID); !ok ||
-		n.NodeType != "exit" || time.Since(n.LastSeen) > 30*time.Second {
-		log.Printf("[Client] session exit %d is no longer valid, re-handshaking", exitID)
-		c.setSession(nil)
-		return
 	}
 	send := time.Unix(0, c.lastSendTime.Load())
 	resp := time.Unix(0, c.lastResponseTime.Load())

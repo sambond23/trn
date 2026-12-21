@@ -37,12 +37,17 @@ func (s *SessionStore) Put(sess *Session) {
 }
 
 func (s *SessionStore) Get(id uint32) (*Session, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+	// Писательский замок: Get продлевает жизнь сессии (скользящий TTL).
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	sess, ok := s.store[id]
 	if !ok {
 		return nil, errors.New("session not found")
 	}
+	// Скользящий TTL: любой обработанный пакет для сессии продлевает её.
+	// Сессия истекает только после SessionTTL простоя — активный туннель
+	// (VPN) не рвётся через час, а брошенные на долго узлы чистит Cleanup.
+	sess.Expires = time.Now().Add(SessionTTL)
 	return sess, nil
 }
 
