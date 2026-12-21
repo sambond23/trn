@@ -10,6 +10,9 @@ trn_tls_*.key
 
 # IDE
 .idea/
+
 # Артефакты локальных тестов VPN
 vpn-test*.log
---vpn-test*wintun.dll
+
+# wintun.dll, распакованный рядом с exe при запуске --vpn
+/wintun.dll
