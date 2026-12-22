@@ -1,6 +1,8 @@
 // trn — единый бинарник сети TRN.
 //
-//	trn.exe                        режим узла: сервер + клиент сети
+//	trn.exe                        режим узла: 3 узла в одном процессе
+//	                               (entry/mid/exit, одно окно)
+//	trn.exe --single               режим узла: один узел (сервер / одна машина)
 //	trn.exe --message "текст"      клиентский режим: отправить сообщение,
 //	                              дождаться ответа и завершиться
 //	trn.exe --chat                 клиентский режим: интерактивный ввод
@@ -43,6 +45,7 @@ func main() {
 	tunnelIPSelftest := flag.Bool("tunnel-ip-selftest", false, "самопроверка IP-in-TRN туннеля: ICMP-пакет через TRN → exit TUN+NAT → интернет")
 	vpnMode := flag.Bool("vpn", false, "VPN-режим (Windows x64): весь трафик системы через TRN (Wintun TUN); нужны права администратора")
 	vpnDuration := flag.Duration("vpn-duration", 0, "длительность VPN-сессии (0 = до Ctrl+C); удобно для автотестов")
+	singleNode := flag.Bool("single", false, "режим узла: запустить один узел вместо трёх (по умолчанию — три узла в одном процессе)")
 	flag.Parse()
 
 	cfg := loadConfig(*configPath)
@@ -80,7 +83,7 @@ func main() {
 		runClientMode(cfg, *message, *chat, *wait)
 		return
 	}
-	runNodeMode(cfg)
+	runNodeMode(cfg, *singleNode)
 }
 
 // runWithTimeout выполняет fn в горутине и обрывает тест по таймауту,
@@ -115,12 +118,52 @@ func loadConfig(path string) *internal.Config {
 	return cfg
 }
 
-func runNodeMode(cfg *internal.Config) {
-	node := internal.NewUniversalNode(cfg)
-	if err := node.Start(); err != nil {
-		log.Fatalf("node start: %v", err)
+// runNodeMode — режим узла: один бинарник поднимает три узла в одном
+// процессе (горутины, одно окно). Логика узлов не меняется: они координуются
+// через встречный порт (bootstrap), gossip и seed ровно как раньше, — просто
+// все три живут в одном процессе. Флаг --single запускает один узел.
+func runNodeMode(cfg *internal.Config, single bool) {
+	count := 3
+	if single {
+		count = 1
+	}
+	if count > 1 {
+		log.Printf("[TRN] запуск %d узлов в одном процессе (одно окно)...", count)
+	}
+	for i := 0; i < count; i++ {
+		nodeCfg := *cfg    // каждому узлу — своя копия конфига
+		nodeCfg.NodeID = 0 // случайный уникальный ID (иная идентичность, сертификат в памяти)
+		if i > 0 {
+			// Фиксированные порты из конфига занимает только первый узел;
+			// следующим сдвигаем их, чтобы узлы в одном процессе не
+			// конфликтовали (:50051/:4433 → :50052/:4434 → :50053/:4435).
+			// Пустые значения остаются пустыми — порты выбирает ОС.
+			nodeCfg.GrpcListen = offsetListenPort(cfg.GrpcListen, i)
+			nodeCfg.Listen = offsetListenPort(cfg.Listen, i)
+		}
+		node := internal.NewUniversalNode(&nodeCfg)
+		if err := node.Start(); err != nil {
+			log.Fatalf("node %d start: %v", i+1, err)
+		}
 	}
 	select {}
+}
+
+// offsetListenPort сдвигает порт в адресе вида ":50051" или "host:50051"
+// на delta. Пустой адрес и адреса без порта возвращаются как есть.
+func offsetListenPort(addr string, delta int) string {
+	if addr == "" || delta == 0 {
+		return addr
+	}
+	host, portStr, err := net.SplitHostPort(addr)
+	if err != nil {
+		return addr
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port <= 0 {
+		return addr
+	}
+	return net.JoinHostPort(host, strconv.Itoa(port+delta))
 }
 
 func runClientMode(cfg *internal.Config, message string, chat bool, wait time.Duration) {
