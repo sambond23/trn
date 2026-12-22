@@ -1039,6 +1039,10 @@ type UniversalNode struct {
 	pins            *PinStore
 	keyRotation     time.Duration
 	bridge          *Bridge // WebSocket-мост для браузеров (localhost)
+
+	// UDP hole punching (узлы за NAT):
+	punch           *PunchHelper // STUN-клиент (nil для публичных узлов)
+	punchedEndpoint atomic.Value // публичный эндпоинт за NAT (string); анонсируется вместо dataAddr
 }
 
 func NewUniversalNode(cfg *Config) *UniversalNode {
@@ -1161,8 +1165,15 @@ func NewUniversalNode(cfg *Config) *UniversalNode {
 	directory.RegisterDirectoryServer(grpcSrv, node)
 	log.Printf("[Node %d] listening: grpc=%s data=%s (host=%s, bootstrap port=%d, quorum=%d nodes)",
 		node.nodeID, node.grpcAddr, node.dataAddr, publicHost, node.bootstrapPort, node.minNodes)
-	if cfg.PublicAddr == "" && unreachableFromInternet(publicHost) {
-		log.Printf("[Node %d] WARNING: анонсирован приватный адрес %s — машина за NAT; другие узлы до неё не достучатся. Для локальной тестовой сети это нормально, но чтобы участвовать в публичной сети: задайте public_addr (внешний IP) и пробросьте на роутере порты %d/tcp (gRPC) и %d/udp (данные).",
+	isNAT := cfg.PublicAddr == "" && unreachableFromInternet(publicHost)
+	if isNAT && node.dataConn != nil {
+		// UDP hole punching: публичный эндпоинт будет найден через STUN у публичных пиров
+		// и анонсирован в реестре вместо приватного адреса (работает для cone NAT).
+		node.punch = NewPunchHelper(node.dataConn, node.publicPeerAddr, node.setPunchedEndpoint)
+		node.punch.Start()
+		log.Printf("[Node %d] за NAT (%s): включён hole punching — публичный эндпоинт будет найден через STUN и анонсирован (cone NAT)", node.nodeID, publicHost)
+	} else if isNAT {
+		log.Printf("[Node %d] WARNING: анонсирован приватный адрес %s — машина за NAT; hole punching требует UDP-транспорт. Задайте public_addr и пробросьте на роутере порты %d/tcp (gRPC) и %d/udp (данные).",
 			node.nodeID, publicHost, node.bootstrapPort, dataPortNum)
 	}
 	return node
@@ -1255,6 +1266,20 @@ func (n *UniversalNode) tlsConnLoop(conn net.Conn) {
 }
 
 func (n *UniversalNode) dispatchPacket(data []byte, src net.Addr) {
+	// Служебные punch/STUN-пакеты (магический маркер) — не трафик сети.
+	// Пакеты TRN начинаются с Version=0x03 и не могут столкнуться с магией (0x54).
+	// У публичных узлов n.punch == nil — вторая проверка коротко замыкается.
+	if udpSrc, ok := src.(*net.UDPAddr); ok && n.dataConn != nil {
+		if isPunchRequest(data) {
+			// Роль STUN-сервера: отвечаем наблюдаемым адресом отправителя.
+			_, _ = n.dataConn.WriteToUDP(buildPunchReply(udpSrc), udpSrc)
+			return
+		}
+		if isPunchReply(data) && n.punch != nil {
+			n.punch.onReply(data)
+			return
+		}
+	}
 	n.mu.RLock()
 	mod := n.activeModule
 	n.mu.RUnlock()
@@ -1499,9 +1524,13 @@ func (n *UniversalNode) selfInfoLocked(role NodeRole) *NodeInfo {
 	ts := time.Now().UnixNano()
 	edPub, _ := n.identity.EdKeys()
 	_, xPub := n.identity.X25519Keys()
+	addr := n.dataAddr
+	if s, ok := n.punchedEndpoint.Load().(string); ok && s != "" {
+		addr = s // публичный эндпоинт за NAT (hole punching)
+	}
 	info := &NodeInfo{
 		ID:        n.nodeID,
-		Address:   n.dataAddr,
+		Address:   addr,
 		GrpcAddr:  n.grpcAddr,
 		PublicKey: edPub,
 		X25519Pub: xPub,
@@ -1515,6 +1544,36 @@ func (n *UniversalNode) selfInfoLocked(role NodeRole) *NodeInfo {
 	}
 	info.RegSig, info.RotationSig = n.identity.SignRegistration(n.nodeID, info.Address, info.GrpcAddr, ts)
 	return info
+}
+
+// publicPeerAddr — публично достижимый адрес пира из реестра (STUN-цель
+// для NAT-узла). Возвращает false, если публичных пиров ещё нет.
+func (n *UniversalNode) publicPeerAddr() (string, bool) {
+	for _, node := range n.registry.GetAllNodes() {
+		if node.ID == n.nodeID {
+			continue
+		}
+		host, _, err := net.SplitHostPort(node.Address)
+		if err != nil || host == "" {
+			continue
+		}
+		if unreachableFromInternet(host) {
+			continue // пир тоже за NAT — как STUN-цель бесполезен
+		}
+		return node.Address, true
+	}
+	return "", false
+}
+
+// setPunchedEndpoint — анонсировать найденный публичный эндпоинт в реестр
+// вместо приватного адреса. Идемпотентно (не переанонсирует без изменения).
+func (n *UniversalNode) setPunchedEndpoint(ep string) {
+	if s, ok := n.punchedEndpoint.Load().(string); ok && s == ep {
+		return
+	}
+	n.punchedEndpoint.Store(ep)
+	n.registry.AddOrUpdate(n.selfInfo())
+	log.Printf("[Node %d] NAT: анонсирован публичный эндпоинт %s (hole punching)", n.nodeID, ep)
 }
 
 // ---------- Фоновые циклы ----------
