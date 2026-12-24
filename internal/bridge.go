@@ -44,6 +44,8 @@ type Bridge struct {
 	mu      sync.Mutex
 	clients map[*websocket.Conn]*sync.Mutex
 	sendMu  sync.Mutex // сериализация SendData (TRNClient не многопоточен)
+
+	server *http.Server
 }
 
 func NewBridge(port int, token, exitCountry string, cfg *Config, statusFn func() map[string]any) *Bridge {
@@ -88,13 +90,19 @@ func (b *Bridge) Start() {
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", b.handleWS)
-	server := &http.Server{
+	b.server = &http.Server{
 		Handler:           mux,
 		ReadHeaderTimeout: 5 * time.Second,
 	}
 	log.Printf("[Bridge] WebSocket API on ws://127.0.0.1:%d (token: %s)", b.port, tokenState(b.token))
-	if err := server.Serve(ln); err != nil {
+	if err := b.server.Serve(ln); err != nil {
 		log.Printf("[Bridge] server failed: %v", err)
+	}
+}
+
+func (b *Bridge) Stop() {
+	if b.server != nil {
+		b.server.Close()
 	}
 }
 

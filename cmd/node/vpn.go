@@ -23,17 +23,17 @@ func runVPN(cfg *internal.Config, duration time.Duration) {
 		// Без прав администратора — просим UAC и перезапускаемся сами:
 		// пользователь просто запускает trn.exe --vpn из любой консоли.
 		if rerr := vpn.RelaunchElevated(os.Args[1:]); rerr != nil {
-			log.Fatalf("[VPN] %v; автозапуск с правами не удался: %v", err, rerr)
+			fatalErr("[VPN] %v; автозапуск с правами не удался: %v", err, rerr)
 		}
 		log.Printf("[VPN] права получены: VPN-сессия работает в новом окне; закрыть окно (или Ctrl+C) = отключиться")
 		return
 	}
 	cli := internal.NewTRNClient(cfg)
 	if err := cli.Connect(); err != nil {
-		log.Fatalf("[VPN] connect: %v", err)
+		fatalErr("[VPN] connect: %v\n\nПодсказка: проверьте, что внешний seed 2.26.197.80:50051 доступен.\nЕсли вы в корпоративной сети/VPN — попробуйте отключить другие VPN (VanyaVPN, Outline).", err)
 	}
 	if _, err := cli.SelectExit(""); err != nil {
-		log.Fatalf("[VPN] exit select: %v", err)
+		fatalErr("[VPN] exit select: %v\n\nВ реестре нет exit-узлов. Проверьте, что на сервере запущены все 3 роли (entry/mid/exit).", err)
 	}
 	// Проба туннеля ДО подъёма адаптера: один ICMP-пакет проходит
 	// client → TRN (entry→mid→exit) → TUN → NAT → 1.1.1.1 → обратно.
@@ -49,7 +49,7 @@ func runVPN(cfg *internal.Config, duration time.Duration) {
 		log.Printf("[VPN] сессия завершится автоматически через %s", duration)
 	}
 	if err := vpn.Start(ctx, cli, vpn.Options{}); err != nil {
-		log.Fatalf("[VPN] %v", err)
+		fatalErr("[VPN] %v", err)
 	}
 	log.Printf("[VPN] отключено, маршруты восстановлены")
 }

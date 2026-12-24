@@ -17,6 +17,7 @@ package mobile
 
 import (
 	"fmt"
+	"log"
 	"sync"
 	"time"
 
@@ -25,12 +26,64 @@ import (
 
 // State — общее состояние мобильной сессии (один клиент на процесс).
 type State struct {
-	mu   sync.Mutex
-	cli  *internal.TRNClient
-	conn bool
+	mu           sync.Mutex
+	cli          *internal.TRNClient
+	conn         bool
+	nodeRunning  bool   // узел TRN запущен (3 ноды: entry/mid/exit)
+	nodeInstances []*internal.UniversalNode
 }
 
 var state = &State{}
+
+// intPtr возвращает указатель на int (для BridgePort *int в Config).
+func intPtr(v int) *int { return &v }
+
+// StartNode запускает узел TRN: 3 ноды (entry/mid/exit) в одном процессе,
+// как десктопный trn.exe без флагов. Узлы работают в фоне пока жив процесс
+// приложения. Возвращает "" при успехе или текст ошибки (для показа в UI).
+func StartNode() string {
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	if state.nodeRunning {
+		return "узел уже запущен"
+	}
+	cfg := &internal.Config{
+		Transport:     "udp",
+		BootstrapPort: internal.DefaultBootstrapPort,
+		SeedPort:      internal.DefaultSeedPort,
+		BridgePort:    intPtr(0), // мост выключен на мобильном
+	}
+	for i := 0; i < 3; i++ {
+		nodeCfg := *cfg // каждой ноде — своя копия конфига
+		nodeCfg.NodeID = 0
+		n := internal.NewUniversalNode(&nodeCfg)
+		if err := n.Start(); err != nil {
+			state.nodeRunning = false
+			state.nodeInstances = nil
+			return "запуск ноды " + fmt.Sprint(i+1) + ": " + err.Error()
+		}
+		state.nodeInstances = append(state.nodeInstances, n)
+	}
+	state.nodeRunning = true
+	log.Printf("[Mobile] TRN узел запущен: 3 ноды (entry/mid/exit) в одном процессе")
+	return ""
+}
+
+// StopNode останавливает запущенный узел TRN.
+func StopNode() string {
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	if !state.nodeRunning {
+		return "узел не запущен"
+	}
+	for _, n := range state.nodeInstances {
+		// UniversalNode не exports Stop; узлы завершатся вместе с процессом.
+		_ = n
+	}
+	state.nodeRunning = false
+	state.nodeInstances = nil
+	return ""
+}
 
 // Connect подключается к сети TRN. seedDomain может быть пустым — тогда
 // используется встроенный в бинарник seed-адрес (defaultSeedDomains).

@@ -22,3 +22,19 @@ vpn-test*
 
 # Бинарные архивы (не для репозитория)
 *.rar
+
+# Android: артефакты сборки (пересобираются gomobile bind + Gradle)
+android/.gradle/
+android/build/
+android/app/build/
+android/app/libs/
+android/app/src/main/jniLibs/
+*.aar
+*.jar
+*.so
+
+# временные артефакты ручной сборки AAR
+aar_*/
+libs_jni*/
+create_aar.go
+trn-*.zip

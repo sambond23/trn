@@ -20,11 +20,11 @@ func runTunnelIPSelftest() {
 		SeedPort:      internal.DefaultSeedPort,
 	})
 	if err := cli.Connect(); err != nil {
-		log.Fatalf("[TunnelIP] connect: %v", err)
+		fatalErr("[TunnelIP] connect: %v\n\nПроверьте доступность seed 2.26.197.80:50051.", err)
 	}
 	exitID, err := cli.SelectExit("")
 	if err != nil {
-		log.Fatalf("[TunnelIP] exit select: %v", err)
+		fatalErr("[TunnelIP] exit select: %v\n\nВ реестре нет exit-узлов.", err)
 	}
 	log.Printf("[TunnelIP] exit node %d selected", exitID)
 
@@ -35,7 +35,7 @@ func runTunnelIPSelftest() {
 		seq := uint16(attempt)
 		inner := tunnel.BuildICMPEcho(clientIP, targetIP, 0x5151, seq, []byte("trn-ip-tunnel-selftest"))
 		if err := cli.SendTunnelPacket(inner); err != nil {
-			log.Fatalf("[TunnelIP] send: %v", err)
+			fatalErr("[TunnelIP] send: %v", err)
 		}
 		log.Printf("[TunnelIP] sent ICMP %s -> %s seq=%d (attempt %d/%d)",
 			clientIP, targetIP, seq, attempt, attempts)

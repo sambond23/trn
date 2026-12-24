@@ -22,6 +22,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -31,6 +32,21 @@ import (
 
 	"golang.org/x/net/proxy"
 )
+
+// fatalErr печатает ошибку, в интерактивном режиме ждёт Enter (чтобы окно не закрылось),
+// и выходит с кодом 1.
+func fatalErr(format string, args ...any) {
+	log.Printf(format, args...)
+	if runtime.GOOS == "windows" {
+		var fi, _ = os.Stderr.Stat()
+		if fi != nil && (fi.Mode()&os.ModeCharDevice) != 0 {
+			log.Printf("Нажмите Enter для выхода...")
+			var buf [1]byte
+			os.Stdin.Read(buf[:])
+		}
+	}
+	os.Exit(1)
+}
 
 func main() {
 	configPath := flag.String("config", "", "путь к конфигу (по умолчанию configs/node.yaml, если есть, иначе значения по умолчанию)")
@@ -113,7 +129,7 @@ func loadConfig(path string) *internal.Config {
 	}
 	cfg, err := internal.LoadConfig(path)
 	if err != nil {
-		log.Fatalf("config load: %v", err)
+		fatalErr("config load: %v", err)
 	}
 	return cfg
 }
@@ -143,7 +159,7 @@ func runNodeMode(cfg *internal.Config, single bool) {
 		}
 		node := internal.NewUniversalNode(&nodeCfg)
 		if err := node.Start(); err != nil {
-			log.Fatalf("node %d start: %v", i+1, err)
+			fatalErr("node %d start: %v", i+1, err)
 		}
 	}
 	select {}
@@ -169,11 +185,11 @@ func offsetListenPort(addr string, delta int) string {
 func runClientMode(cfg *internal.Config, message string, chat bool, wait time.Duration) {
 	cli := internal.NewTRNClient(cfg)
 	if err := cli.Connect(); err != nil {
-		log.Fatalf("connect: %v", err)
+		fatalErr("connect: %v\n\nПодсказка: проверьте, что внешний seed 2.26.197.80:50051 доступен.\nЕсли вы в корпоративной сети/VPN — попробуйте отключить другие VPN (VanyaVPN, Outline).", err)
 	}
 	// ExitCountry может быть пустым — тогда узел выхода выбирается случайно.
 	if _, err := cli.SelectExit(cfg.ExitCountry); err != nil {
-		log.Fatalf("exit select: %v", err)
+		fatalErr("exit select: %v\n\nВ реестре нет exit-узлов. Проверьте, что на сервере запущены все 3 роли (entry/mid/exit).", err)
 	}
 	if message != "" {
 		// UDP не обнаруживает потерю (мёртвый exit молча съедает пакеты),
@@ -183,7 +199,7 @@ func runClientMode(cfg *internal.Config, message string, chat bool, wait time.Du
 		for i := 1; i <= attempts; i++ {
 			before := cli.ResponseCount()
 			if err := cli.SendData([]byte(message)); err != nil {
-				log.Fatalf("send: %v", err)
+				fatalErr("send: %v", err)
 			}
 			time.Sleep(wait)
 			if cli.ResponseCount() > before {
@@ -207,23 +223,23 @@ func runClientMode(cfg *internal.Config, message string, chat bool, wait time.Du
 func runTunnelEcho(cfg *internal.Config) {
 	cli := internal.NewTRNClient(cfg)
 	if err := cli.Connect(); err != nil {
-		log.Fatalf("[TunnelEcho] connect: %v", err)
+		fatalErr("[TunnelEcho] connect: %v\n\nПроверьте доступность seed 2.26.197.80:50051.", err)
 	}
 	s, err := cli.OpenStream("echo", 0)
 	if err != nil {
-		log.Fatalf("[TunnelEcho] open stream: %v", err)
+		fatalErr("[TunnelEcho] open stream: %v", err)
 	}
 	defer s.Close()
 
 	const msg = "hello-trn-stream-12345"
 	log.Printf("[TunnelEcho] stream opened, sending %q", msg)
 	if err := s.Write([]byte(msg)); err != nil {
-		log.Fatalf("[TunnelEcho] write: %v", err)
+		fatalErr("[TunnelEcho] write: %v", err)
 	}
 	buf := make([]byte, 4096)
 	n, err := s.Read(buf)
 	if err != nil {
-		log.Fatalf("[TunnelEcho] read echo: %v", err)
+		fatalErr("[TunnelEcho] read echo: %v", err)
 	}
 	echo := string(buf[:n])
 	log.Printf("[TunnelEcho] got echo: %q", echo)
@@ -241,26 +257,26 @@ func runTunnelEcho(cfg *internal.Config) {
 func runTunnelHTTP(cfg *internal.Config, target string) {
 	host, portStr, err := net.SplitHostPort(target)
 	if err != nil {
-		log.Fatalf("[TunnelHTTP] bad target %q (expect host:port): %v", target, err)
+		fatalErr("[TunnelHTTP] bad target %q (expect host:port): %v", target, err)
 	}
 	port, err := strconv.Atoi(portStr)
 	if err != nil {
-		log.Fatalf("[TunnelHTTP] bad port: %v", err)
+		fatalErr("[TunnelHTTP] bad port: %v", err)
 	}
 	cli := internal.NewTRNClient(cfg)
 	if err := cli.Connect(); err != nil {
-		log.Fatalf("[TunnelHTTP] connect: %v", err)
+		fatalErr("[TunnelHTTP] connect: %v\n\nПроверьте доступность seed 2.26.197.80:50051.", err)
 	}
 	s, err := cli.OpenStream(host, port)
 	if err != nil {
-		log.Fatalf("[TunnelHTTP] open stream to %s: %v", target, err)
+		fatalErr("[TunnelHTTP] open stream to %s: %v", target, err)
 	}
 	defer s.Close()
 
 	req := "GET / HTTP/1.0\r\nHost: " + host + "\r\nUser-Agent: trn-tunnel-test\r\nAccept: */*\r\n\r\n"
 	log.Printf("[TunnelHTTP] stream to %s opened, sending HTTP GET", target)
 	if err := s.Write([]byte(req)); err != nil {
-		log.Fatalf("[TunnelHTTP] write: %v", err)
+		fatalErr("[TunnelHTTP] write: %v", err)
 	}
 	var resp []byte
 	buf := make([]byte, 4096)
@@ -299,24 +315,24 @@ func runMobileSelftest() {
 	log.Printf("[MobileSelftest] status before connect: %s", mobile.Status())
 
 	if err := mobile.Connect("", ""); err != "" {
-		log.Fatalf("[MobileSelftest] connect failed: %s", err)
+		fatalErr("[MobileSelftest] connect failed: %s\n\nПроверьте доступность seed 2.26.197.80:50051.", err)
 	}
 	log.Printf("[MobileSelftest] connect OK, status: %s", mobile.Status())
 	if mobile.Status() != "connected" {
-		log.Fatalf("[MobileSelftest] expected status 'connected', got %q", mobile.Status())
+		fatalErr("[MobileSelftest] expected status 'connected', got %q", mobile.Status())
 	}
 
 	resp := mobile.SendTest("mobile-selftest-2026", 20)
 	log.Printf("[MobileSelftest] sendTest response: %q", resp)
 	if !strings.Contains(resp, "TRN-ACK") {
-		log.Fatalf("[MobileSelftest] expected TRN-ACK in response, got %q", resp)
+		fatalErr("[MobileSelftest] expected TRN-ACK in response, got %q", resp)
 	}
 	log.Printf("[MobileSelftest] sendTest SUCCESS")
 
 	mobile.Disconnect()
 	log.Printf("[MobileSelftest] disconnect, status: %s", mobile.Status())
 	if mobile.Status() != "disconnected" {
-		log.Fatalf("[MobileSelftest] expected status 'disconnected', got %q", mobile.Status())
+		fatalErr("[MobileSelftest] expected status 'disconnected', got %q", mobile.Status())
 	}
 	log.Printf("[MobileSelftest] ALL SUCCESS: gomobile-API works end-to-end")
 }
@@ -329,14 +345,14 @@ func runSocks5Proxy(addr string) {
 		SeedPort:      internal.DefaultSeedPort,
 	})
 	if err := cli.Connect(); err != nil {
-		log.Fatalf("[Socks5] connect: %v", err)
+		fatalErr("[Socks5] connect: %v\n\nПроверьте доступность seed 2.26.197.80:50051.", err)
 	}
 	if _, err := cli.SelectExit(""); err != nil {
-		log.Fatalf("[Socks5] exit select: %v", err)
+		fatalErr("[Socks5] exit select: %v\n\nВ реестре нет exit-узлов.", err)
 	}
 	bridge, err := internal.NewSocks5Bridge(cli, addr)
 	if err != nil {
-		log.Fatalf("[Socks5] listen %s: %v", addr, err)
+		fatalErr("[Socks5] listen %s: %v", addr, err)
 	}
 	log.Printf("[Socks5] TRN SOCKS5-прокси на %s", bridge.Addr())
 	log.Printf("[Socks5] Укажите этот SOCKS5-адрес в браузере/приложениях — трафик пойдёт через TRN. Ctrl+C для остановки.")
@@ -354,14 +370,14 @@ func runSocks5Selftest() {
 		SeedPort:      internal.DefaultSeedPort,
 	})
 	if err := cli.Connect(); err != nil {
-		log.Fatalf("[Socks5Selftest] connect: %v", err)
+		fatalErr("[Socks5Selftest] connect: %v\n\nПроверьте доступность seed 2.26.197.80:50051.", err)
 	}
 	if _, err := cli.SelectExit(""); err != nil {
-		log.Fatalf("[Socks5Selftest] exit select: %v", err)
+		fatalErr("[Socks5Selftest] exit select: %v\n\nВ реестре нет exit-узлов.", err)
 	}
 	bridge, err := internal.NewSocks5Bridge(cli, "127.0.0.1:0")
 	if err != nil {
-		log.Fatalf("[Socks5Selftest] bridge listen: %v", err)
+		fatalErr("[Socks5Selftest] bridge listen: %v", err)
 	}
 	go bridge.Serve()
 	defer bridge.Close()
@@ -369,7 +385,7 @@ func runSocks5Selftest() {
 
 	dialer, err := proxy.SOCKS5("tcp", bridge.Addr(), nil, nil)
 	if err != nil {
-		log.Fatalf("[Socks5Selftest] socks dialer: %v", err)
+		fatalErr("[Socks5Selftest] socks dialer: %v", err)
 	}
 	client := &http.Client{
 		Transport: &http.Transport{Dial: dialer.Dial},

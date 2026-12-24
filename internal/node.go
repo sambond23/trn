@@ -42,6 +42,7 @@ const minNodesForRoles = 3
 type Module interface {
 	Role() NodeRole
 	HandlePacket(data []byte, clientAddr net.Addr) error
+	Stop()
 }
 
 // ---------- AddrMap ----------
@@ -99,6 +100,9 @@ type moduleCore struct {
 }
 
 func (b *moduleCore) Role() NodeRole { return b.role }
+
+// Stop освобождает ресурсы модуля (базовая реализация — no-op).
+func (b *moduleCore) Stop() {}
 
 // dialAndWrite отправляет данные на адрес с учётом настроенного транспорта.
 // TLS-соединения проверяют отпечаток сертификата узла по PinStore.
@@ -1844,5 +1848,65 @@ func (n *UniversalNode) ActivateRole(role NodeRole) error {
 	n.registry.AddOrUpdate(n.selfInfo())
 
 	log.Printf("[Node %d] ActivateRole: role %s activated (country=%s)", n.nodeID, role, n.country)
+	return nil
+}
+
+// Stop останавливает все фоновые циклы, слушатели и gRPC-сервер.
+func (n *UniversalNode) Stop() error {
+	log.Printf("[Node %d] stopping...", n.nodeID)
+
+	// Останавливаем балансировщик
+	if n.balancer != nil {
+		n.balancer.Stop()
+	}
+
+	// Останавливаем discovery (multicast)
+	if n.discovery != nil {
+		n.discovery.Stop()
+	}
+
+	// Останавливаем gossip
+	if n.gossip != nil {
+		n.gossip.Stop()
+	}
+
+	// Останавливаем bridge
+	if n.bridge != nil {
+		n.bridge.Stop()
+	}
+
+	// Останавливаем punch helper
+	if n.punch != nil {
+		n.punch.Stop()
+	}
+
+	// Закрываем активный модуль роли
+	n.mu.Lock()
+	if n.activeModule != nil {
+		n.activeModule.Stop()
+		n.activeModule = nil
+	}
+	n.mu.Unlock()
+
+	// Останавливаем gRPC-сервер
+	if n.grpcServer != nil {
+		n.grpcServer.GracefulStop()
+	}
+
+	// Закрываем слушатели
+	if n.grpcLis != nil {
+		n.grpcLis.Close()
+	}
+	if n.bootstrapLis != nil {
+		n.bootstrapLis.Close()
+	}
+	if n.dataLis != nil {
+		n.dataLis.Close()
+	}
+	if n.dataConn != nil {
+		n.dataConn.Close()
+	}
+
+	log.Printf("[Node %d] stopped", n.nodeID)
 	return nil
 }
