@@ -1,8 +1,14 @@
 package com.trn.app;
 
+import android.app.Notification;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.app.PendingIntent;
+import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.net.VpnService;
+import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.ParcelFileDescriptor;
@@ -28,6 +34,8 @@ import mobile.Mobile;
 public class TrnVpnService extends VpnService {
 
     private static final String TAG = "TrnVpnService";
+    private static final String CHANNEL_ID = "trn_vpn";
+    private static final int NOTIF_ID = 1;
 
     public static final String ACTION_START = "com.trn.app.action.START";
     public static final String ACTION_STOP = "com.trn.app.action.STOP";
@@ -68,10 +76,14 @@ public class TrnVpnService extends VpnService {
         }
         if (ACTION_START.equals(action)) {
             if (running) {
+                goForeground(getString(R.string.status_connected));
                 broadcastStatus(STATE_CONNECTED, null);
                 return START_STICKY;
             }
             stopRequested = false;
+            // Сервис сразу становится foreground: иначе Android 8+ остановит
+            // его, как только пользователь свернёт приложение (VPN пропадёт).
+            goForeground(getString(R.string.status_connecting));
             final int seq = startSeq.incrementAndGet();
             broadcastStatus(STATE_CONNECTING, null);
             Thread t = new Thread(new Runnable() {
@@ -155,6 +167,7 @@ public class TrnVpnService extends VpnService {
             running = true;
             Log.i(TAG, "VPN запущен: TUN fd=" + fd + " MTU=" + MTU
                     + " IP=" + CLIENT_IP + " DNS=" + DNS);
+            updateNotification(getString(R.string.status_connected));
             broadcastStatus(STATE_CONNECTED, null);
         } catch (Throwable t) {
             if (pfd != null) {
@@ -180,6 +193,7 @@ public class TrnVpnService extends VpnService {
                 stopRequested = true;
                 running = false;
                 safeStopVpnAndDisconnect();
+                stopForeground(STOP_FOREGROUND_REMOVE);
                 broadcastStatus(STATE_DISCONNECTED, message);
                 stopSelf();
             }
@@ -196,8 +210,58 @@ public class TrnVpnService extends VpnService {
         if (wasRunning) {
             Log.i(TAG, "VPN остановлен");
         }
+        stopForeground(STOP_FOREGROUND_REMOVE);
         broadcastStatus(STATE_DISCONNECTED, null);
         stopSelf();
+    }
+
+    /** Уведомление foreground-сервиса (постоянное, с кнопкой «Отключить»). */
+    private Notification buildNotification(String text) {
+        Intent stop = new Intent(this, TrnVpnService.class);
+        stop.setAction(ACTION_STOP);
+        PendingIntent pi = PendingIntent.getService(this, 0, stop,
+                PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+        Notification.Builder nb = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
+                ? new Notification.Builder(this, CHANNEL_ID)
+                : new Notification.Builder(this);
+        nb.setContentTitle("TRN VPN")
+                .setContentText(text)
+                .setSmallIcon(android.R.drawable.ic_lock_lock)
+                .setOngoing(true)
+                .addAction(android.R.drawable.ic_lock_lock, getString(R.string.disconnect_btn), pi);
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
+            nb.setPriority(Notification.PRIORITY_LOW);
+        }
+        return nb.build();
+    }
+
+    /** Переводит сервис в foreground (канал уведомлений создаётся один раз). */
+    private void goForeground(String text) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+            if (nm != null && nm.getNotificationChannel(CHANNEL_ID) == null) {
+                NotificationChannel ch = new NotificationChannel(CHANNEL_ID,
+                        "TRN VPN", NotificationManager.IMPORTANCE_LOW);
+                ch.setDescription("Состояние VPN-подключения TRN");
+                nm.createNotificationChannel(ch);
+            }
+        }
+        try {
+            startForeground(NOTIF_ID, buildNotification(text));
+        } catch (Throwable t) {
+            Log.w(TAG, "startForeground: " + t);
+        }
+    }
+
+    private void updateNotification(String text) {
+        try {
+            NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+            if (nm != null) {
+                nm.notify(NOTIF_ID, buildNotification(text));
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "updateNotification: " + t);
+        }
     }
 
     private void safeStopVpnAndDisconnect() {
@@ -239,6 +303,7 @@ public class TrnVpnService extends VpnService {
         stopRequested = true;
         running = false;
         safeStopVpnAndDisconnect();
+        stopForeground(STOP_FOREGROUND_REMOVE);
         super.onDestroy();
     }
 }
