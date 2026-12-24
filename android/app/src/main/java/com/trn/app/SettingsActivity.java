@@ -3,6 +3,8 @@ package com.trn.app;
 import android.app.AlertDialog;
 import android.content.DialogInterface;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
 import android.view.View;
 import android.widget.Button;
 import android.widget.CompoundButton;
@@ -21,6 +23,8 @@ public class SettingsActivity extends AppCompatActivity {
 
     private Switch nodeSwitch;
     private TextView nodeSummary;
+    /** Подавляет реакцию слушателя при программной установке переключателя. */
+    private boolean suppressSwitchCallback = false;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -31,13 +35,15 @@ public class SettingsActivity extends AppCompatActivity {
         nodeSummary = findViewById(R.id.nodeSummary);
         Button backButton = findViewById(R.id.backButton);
 
-        // Восстанавливаем состояние из нативного слоя
-        boolean nodeRunning = isNodeRunning();
-        nodeSwitch.setChecked(nodeRunning);
+        // Восстанавливаем реальное состояние из нативного слоя.
+        nodeSwitch.setChecked(Mobile.nodeRunning());
 
         nodeSwitch.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
             @Override
             public void onCheckedChanged(CompoundButton buttonView, boolean isChecked) {
+                if (suppressSwitchCallback) {
+                    return;
+                }
                 if (isChecked) {
                     showNodeWarning();
                 } else {
@@ -54,10 +60,10 @@ public class SettingsActivity extends AppCompatActivity {
         });
     }
 
-    private boolean isNodeRunning() {
-        // Проверяем через нативный слой (всегда false на старте, т.к. нет экспортированной ф-ции)
-        // Ориентируемся на локальное состояние переключателя
-        return nodeSwitch.isChecked();
+    private void setSwitchSilently(boolean checked) {
+        suppressSwitchCallback = true;
+        nodeSwitch.setChecked(checked);
+        suppressSwitchCallback = false;
     }
 
     private void showNodeWarning() {
@@ -73,7 +79,7 @@ public class SettingsActivity extends AppCompatActivity {
                 .setNegativeButton(R.string.cancel, new DialogInterface.OnClickListener() {
                     @Override
                     public void onClick(DialogInterface dialog, int which) {
-                        nodeSwitch.setChecked(false);
+                        setSwitchSilently(false);
                     }
                 })
                 .setCancelable(false)
@@ -84,8 +90,8 @@ public class SettingsActivity extends AppCompatActivity {
         new Thread(new Runnable() {
             @Override
             public void run() {
-                String err = Mobile.startNode();
-                new android.os.Handler(android.os.Looper.getMainLooper()).post(new Runnable() {
+                final String err = Mobile.startNode();
+                new Handler(Looper.getMainLooper()).post(new Runnable() {
                     @Override
                     public void run() {
                         if (err.isEmpty()) {
@@ -94,7 +100,7 @@ public class SettingsActivity extends AppCompatActivity {
                         } else {
                             Toast.makeText(SettingsActivity.this,
                                     "Ошибка запуска узла: " + err, Toast.LENGTH_LONG).show();
-                            nodeSwitch.setChecked(false);
+                            setSwitchSilently(false);
                         }
                     }
                 });
@@ -103,17 +109,23 @@ public class SettingsActivity extends AppCompatActivity {
     }
 
     private void stopNode() {
-        String err = Mobile.stopNode();
-        if (!err.isEmpty()) {
-            Toast.makeText(SettingsActivity.this, err, Toast.LENGTH_SHORT).show();
-        } else {
-            Toast.makeText(SettingsActivity.this, "TRN узел остановлен", Toast.LENGTH_SHORT).show();
-        }
-    }
-
-    @Override
-    protected void onDestroy() {
-        // Не останавливаем узел при выходе из настроек — он продолжает работать
-        super.onDestroy();
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                final String err = Mobile.stopNode();
+                new Handler(Looper.getMainLooper()).post(new Runnable() {
+                    @Override
+                    public void run() {
+                        if (!err.isEmpty()) {
+                            Toast.makeText(SettingsActivity.this, err, Toast.LENGTH_SHORT).show();
+                            setSwitchSilently(true);
+                        } else {
+                            Toast.makeText(SettingsActivity.this,
+                                    "TRN узел остановлен", Toast.LENGTH_SHORT).show();
+                        }
+                    }
+                });
+            }
+        }).start();
     }
 }

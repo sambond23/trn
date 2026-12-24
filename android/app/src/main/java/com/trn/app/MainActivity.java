@@ -1,9 +1,12 @@
 package com.trn.app;
 
+import android.content.BroadcastReceiver;
+import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
+import android.net.VpnService;
+import android.os.Build;
 import android.os.Bundle;
-import android.os.Handler;
-import android.os.Looper;
 import android.view.View;
 import android.widget.Button;
 import android.widget.TextView;
@@ -14,14 +17,36 @@ import androidx.appcompat.app.AppCompatActivity;
 import mobile.Mobile;
 
 /**
- * Главный экран TRN: кнопка подключения к сети и переход в настройки.
+ * Главный экран TRN: подключение к сети через системный VPN (VpnService)
+ * и переход в настройки.
  */
 public class MainActivity extends AppCompatActivity {
+
+    private static final int REQ_VPN_CONSENT = 1001;
 
     private Button connectButton;
     private Button settingsButton;
     private TextView statusText;
-    private boolean connected = false;
+
+    /** disconnected | connecting | connected */
+    private String uiState = TrnVpnService.STATE_DISCONNECTED;
+    private boolean receiverRegistered = false;
+
+    /** Статусы от VPN-сервиса (подключение/ошибка/отключение). */
+    private final BroadcastReceiver statusReceiver = new BroadcastReceiver() {
+        @Override
+        public void onReceive(Context context, Intent intent) {
+            String state = intent.getStringExtra(TrnVpnService.EXTRA_STATE);
+            String error = intent.getStringExtra(TrnVpnService.EXTRA_ERROR);
+            if (error != null && !error.isEmpty()) {
+                Toast.makeText(MainActivity.this, error, Toast.LENGTH_LONG).show();
+            }
+            if (state != null) {
+                uiState = state;
+                updateUI();
+            }
+        }
+    };
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -37,10 +62,10 @@ public class MainActivity extends AppCompatActivity {
         connectButton.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
-                if (connected) {
-                    disconnect();
+                if (TrnVpnService.STATE_DISCONNECTED.equals(uiState)) {
+                    requestConnect();
                 } else {
-                    connect();
+                    disconnect();
                 }
             }
         });
@@ -56,62 +81,88 @@ public class MainActivity extends AppCompatActivity {
     @Override
     protected void onResume() {
         super.onResume();
-        // Синхронизируем статус с нативным слоем
-        String status = Mobile.status();
-        connected = status.equals("connected");
-        updateUI();
-    }
-
-    private void connect() {
-        setConnecting(true);
-        // Подключаемся в фоновом потоке (Mobile.connect блокирует)
-        new Thread(new Runnable() {
-            @Override
-            public void run() {
-                String err = Mobile.connect("", "");
-                new Handler(Looper.getMainLooper()).post(new Runnable() {
-                    @Override
-                    public void run() {
-                        if (err.isEmpty()) {
-                            connected = true;
-                            updateUI();
-                            Toast.makeText(MainActivity.this,
-                                    "TRN подключён", Toast.LENGTH_SHORT).show();
-                        } else {
-                            Toast.makeText(MainActivity.this,
-                                    "Ошибка подключения: " + err, Toast.LENGTH_LONG).show();
-                            setConnecting(false);
-                        }
-                    }
-                });
-            }
-        }).start();
-    }
-
-    private void disconnect() {
-        Mobile.disconnect();
-        connected = false;
-        updateUI();
-        Toast.makeText(MainActivity.this, "TRN отключён", Toast.LENGTH_SHORT).show();
-    }
-
-    private void setConnecting(boolean connecting) {
-        connectButton.setEnabled(!connecting);
-        if (connecting) {
-            connectButton.setText(R.string.status_connecting);
-            statusText.setText(R.string.status_connecting);
+        IntentFilter filter = new IntentFilter(TrnVpnService.ACTION_STATUS);
+        if (Build.VERSION.SDK_INT >= 33) {
+            registerReceiver(statusReceiver, filter, Context.RECEIVER_NOT_EXPORTED);
         } else {
-            updateUI();
+            registerReceiver(statusReceiver, filter);
+        }
+        receiverRegistered = true;
+        syncState();
+    }
+
+    @Override
+    protected void onPause() {
+        if (receiverRegistered) {
+            unregisterReceiver(statusReceiver);
+            receiverRegistered = false;
+        }
+        super.onPause();
+    }
+
+    /** Синхронизация UI с реальным состоянием сервиса/ядра. */
+    private void syncState() {
+        String status = Mobile.status();
+        if (TrnVpnService.isRunning() && "connected".equals(status)) {
+            uiState = TrnVpnService.STATE_CONNECTED;
+        } else if ("connecting".equals(status)) {
+            uiState = TrnVpnService.STATE_CONNECTING;
+        } else {
+            uiState = TrnVpnService.STATE_DISCONNECTED;
+        }
+        updateUI();
+    }
+
+    /** Запрос разрешения Android на VPN (VpnService.prepare), затем запуск. */
+    private void requestConnect() {
+        Intent consent = VpnService.prepare(this);
+        if (consent != null) {
+            startActivityForResult(consent, REQ_VPN_CONSENT);
+            return;
+        }
+        startVpnService();
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == REQ_VPN_CONSENT) {
+            if (resultCode == RESULT_OK) {
+                startVpnService();
+            } else {
+                Toast.makeText(this, R.string.vpn_permission_denied, Toast.LENGTH_LONG).show();
+            }
         }
     }
 
+    private void startVpnService() {
+        uiState = TrnVpnService.STATE_CONNECTING;
+        updateUI();
+        Intent i = new Intent(this, TrnVpnService.class);
+        i.setAction(TrnVpnService.ACTION_START);
+        startService(i);
+    }
+
+    private void disconnect() {
+        Intent i = new Intent(this, TrnVpnService.class);
+        i.setAction(TrnVpnService.ACTION_STOP);
+        startService(i);
+    }
+
     private void updateUI() {
-        if (connected) {
+        if (TrnVpnService.STATE_CONNECTED.equals(uiState)) {
             connectButton.setText(R.string.disconnect_btn);
+            connectButton.setEnabled(true);
             statusText.setText(R.string.status_connected);
             statusText.setTextColor(getResources().getColor(android.R.color.holo_green_dark));
+        } else if (TrnVpnService.STATE_CONNECTING.equals(uiState)) {
+            connectButton.setText(R.string.cancel_btn);
+            connectButton.setEnabled(true);
+            statusText.setText(R.string.status_connecting);
+            statusText.setTextColor(getResources().getColor(android.R.color.darker_gray));
         } else {
             connectButton.setText(R.string.connect_btn);
+            connectButton.setEnabled(true);
             statusText.setText(R.string.status_disconnected);
             statusText.setTextColor(getResources().getColor(android.R.color.holo_red_dark));
         }

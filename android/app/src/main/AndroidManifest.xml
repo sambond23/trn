@@ -28,6 +28,16 @@
             android:name=".SettingsActivity"
             android:exported="false" />
 
+        <!-- Системный VPN (TUN): сервис привязывается системой с правом BIND_VPN_SERVICE -->
+        <service
+            android:name=".TrnVpnService"
+            android:permission="android.permission.BIND_VPN_SERVICE"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.net.VpnService" />
+            </intent-filter>
+        </service>
+
     </application>
 
 </manifest>
