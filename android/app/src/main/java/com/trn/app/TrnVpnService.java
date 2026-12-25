@@ -123,7 +123,9 @@ public class TrnVpnService extends VpnService {
 
     /**
      * Фоновый поток: настройки фильтра в Go-ядре, подключение к сети TRN,
-     * затем поднятие TUN на главном потоке.
+     * затем поднятие TUN (тоже здесь: builder/excludeRoute/establish —
+     * binder-вызовы, работают из любого потока; на главном потоке они
+     * замораживали интерфейс при большом списке маршрутов).
      */
     private void connectAndEstablish(final int seq) {
         configureGoKernel();
@@ -146,14 +148,10 @@ public class TrnVpnService extends VpnService {
             fail(seq, "Ошибка подключения: " + (err == null ? "неизвестно" : err));
             return;
         }
-        mainHandler.post(new Runnable() {
-            @Override
-            public void run() {
-                if (seq == startSeq.get()) {
-                    establishTun(seq);
-                }
-            }
-        });
+        if (seq != startSeq.get()) {
+            return;
+        }
+        establishTun(seq);
     }
 
     /**
@@ -175,7 +173,7 @@ public class TrnVpnService extends VpnService {
         }
     }
 
-    /** Главный поток: создаёт TUN (VpnService.Builder) и передаёт fd в Go-ядро. */
+    /** Фоновый поток: создаёт TUN (VpnService.Builder) и передаёт fd в Go-ядро. */
     private void establishTun(final int seq) {
         ParcelFileDescriptor pfd = null;
         try {

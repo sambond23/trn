@@ -250,10 +250,16 @@ func (v *Vpn) addRoutes() error {
 		prefixes := netfilter.LocalPrefixes(v.opts.LocalCountry, v.opts.CacheDir)
 		netfilter.RefreshLocalPrefixesAsync(v.opts.LocalCountry, v.opts.CacheDir)
 		if len(prefixes) > 0 {
+			// Агрегация: плотные /16-блоки сворачиваются в один /16 — вместо
+			// тысяч маршрутов добавляются десятки/сотни грубых (подключение
+			// быстрее). Адреса внутри свёрнутых блоков тоже идут напрямую —
+			// это подсети страны, поведение соответствует задаче обхода.
+			before := len(prefixes)
+			prefixes = netfilter.AggregateForExclude(prefixes, netfilter.DefaultExcludeDensity)
 			added, existing, failed := netfilter.AddPhysicalRoutes(v.physIndex, v.physGateway, prefixes)
 			v.localRoutes = added
-			log.Printf("[VPN] местные сайты (%s): %d подсетей напрямую через физический шлюз (добавлено %d, уже было %d, ошибок %d)",
-				netfilter.NormalizeCountry(v.opts.LocalCountry), len(prefixes), len(added), existing, failed)
+			log.Printf("[VPN] местные сайты (%s): %d подсетей напрямую через физический шлюз (агрегировано с %d; добавлено %d, уже было %d, ошибок %d)",
+				netfilter.NormalizeCountry(v.opts.LocalCountry), len(prefixes), before, len(added), existing, failed)
 		} else {
 			log.Printf("[VPN] предупреждение: список подсетей страны %q не найден — местные сайты пойдут через VPN (список загружается в фоне, переподключите VPN)",
 				netfilter.NormalizeCountry(v.opts.LocalCountry))

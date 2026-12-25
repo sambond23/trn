@@ -289,6 +289,14 @@ func LocalCIDRs() string {
 	if len(prefixes) == 0 {
 		return ""
 	}
+	// Агрегация: плотные /16-блоки сворачиваются в один /16 — на Android число
+	// вызовов Builder.excludeRoute и размер binder-транзакции establish() падают
+	// в разы (MIUI переносит маршруты секундами). Покрытие входа сохраняется:
+	// каждый исходный адрес входит в выходной префикс.
+	before := len(prefixes)
+	prefixes = netfilter.AggregateForExclude(prefixes, netfilter.DefaultExcludeDensity)
+	log.Printf("[Mobile] местные подсети (%s): агрегировано %d -> %d префиксов для исключений",
+		country, before, len(prefixes))
 	parts := make([]string, 0, len(prefixes))
 	for _, p := range prefixes {
 		parts = append(parts, p.String())
