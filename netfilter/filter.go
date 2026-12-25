@@ -21,8 +21,12 @@ type Options struct {
 // Filter обрабатывает IP-пакеты, проходящие через TUN:
 //   - DNS-запросы к VirtualDNS перенаправляет на UpstreamDNS (NAT по порту)
 //     и возвращает ответы приложению от имени VirtualDNS;
-//   - DNS-запросы к любому серверу (UDP:53) проверяет по списку рекламы и на
-//     заблокированные домены отвечает NXDOMAIN локально, не выпуская запрос в сеть.
+//   - DNS-запросы к любому серверу (UDP:53 и TCP:53) проверяет по списку
+//     рекламы и на заблокированные домены отвечает NXDOMAIN локально,
+//     не выпуская запрос в сеть;
+//   - DNS-over-HTTPS/DoT к известным резолверам (порты 443/853: по IP и по
+//     SNI в ClientHello) обрывает TCP RST — клиент откатывается на системный
+//     DNS, который проходит под фильтром.
 //
 // Безопасен для одновременных вызовов ProcessOutbound и ProcessInbound
 // (разные горутины насосов TUN).
@@ -61,8 +65,9 @@ func zeroAddr() netip.Addr { return netip.Addr{} }
 //     для заблокированного рекламного домена), или nil.
 //
 // Для DNS-запросов к VirtualDNS (UDP и TCP порт 53) адрес назначения
-// подменяется на UpstreamDNS; для UDP-запросов к любому DNS-серверу
-// проверяется список рекламы.
+// подменяется на UpstreamDNS; для DNS-запросов к любому серверу
+// (UDP:53 и TCP:53) проверяется список рекламы; DoH/DoT к известным
+// резолверам (443/853) обрывается TCP RST.
 func (f *Filter) ProcessOutbound(pkt []byte) (out, reply []byte) {
 	if f == nil {
 		return pkt, nil
@@ -120,17 +125,45 @@ func (f *Filter) ProcessOutbound(pkt []byte) (out, reply []byte) {
 		return rewriteIP(pkt, ihl, zeroAddr(), upstreamDNSAddr, false, true), nil
 	}
 
-	// TCP: только прозрачный NAT виртуального DNS (фильтрация — на UDP:53).
+	// TCP: обрыв DoH/DoT к известным резолверам (RST), фильтрация DNS
+	// поверх TCP:53 как для UDP, остальное — прозрачно.
 	if len(payload) < 20 {
 		return pkt, nil
 	}
 	sport := binary.BigEndian.Uint16(payload[0:2])
 	dport := binary.BigEndian.Uint16(payload[2:4])
-	if dport != dnsPort || dst != virtualDNSAddr.As4() {
-		return pkt, nil
+
+	if isBlockedDoH(netip.AddrFrom4(dst), dport) {
+		f.blocked.Add(1)
+		return nil, buildTCPReset(pkt, ihl, payload)
 	}
-	f.natRemember(protoTCP, sport)
-	return rewriteIP(pkt, ihl, zeroAddr(), upstreamDNSAddr, false, true), nil
+	// DoH по имени хоста (Chrome/Firefox/Brave идут к резолверу через CDN):
+	// режем по SNI в ClientHello, который может прийти в SYN (TFO) или
+	// отдельным сегментом.
+	if (dport == httpsPort || dport == doTPort) && len(payload) > 20 {
+		if sni, ok := tlsClientHelloSNI(payload[20:]); ok && isBlockedDoHSNI(sni) {
+			f.blocked.Add(1)
+			return nil, buildTCPReset(pkt, ihl, payload)
+		}
+	}
+	if dport == dnsPort {
+		isVirtual := dst == virtualDNSAddr.As4()
+		if f.adBlock && len(payload) > 22 {
+			msgLen := int(binary.BigEndian.Uint16(payload[20:22]))
+			if msgLen >= 12 && 22+msgLen <= len(payload) {
+				if q, ok := parseDNSQuery(payload[22 : 22+msgLen]); ok && f.isBlocked(q.domain) {
+					f.blocked.Add(1)
+					return nil, buildNXDOMAINReplyTCP(pkt, ihl, payload, payload[22:22+msgLen], q)
+				}
+			}
+		}
+		if !isVirtual {
+			return pkt, nil
+		}
+		f.natRemember(protoTCP, sport)
+		return rewriteIP(pkt, ihl, zeroAddr(), upstreamDNSAddr, false, true), nil
+	}
+	return pkt, nil
 }
 
 // ProcessInbound обрабатывает IPv4-пакет, пришедший из TRN (ответ интернета),
@@ -244,7 +277,7 @@ func buildNXDOMAINReply(queryPkt []byte, ihl int, udp []byte, q dnsQuery) []byte
 	dns := make([]byte, q.questionEnd)
 	copy(dns[0:2], queryDNS[0:2]) // ID транзакции
 	// QR=1, opcode и RD из запроса, RA=1, RCODE=3 (NXDOMAIN)
-	flags := uint16(0x8000 | 0x0080 | 0x0003) | (q.flags & 0x7900)
+	flags := uint16(0x8000|0x0080|0x0003) | (q.flags & 0x7900)
 	binary.BigEndian.PutUint16(dns[2:4], flags)
 	binary.BigEndian.PutUint16(dns[4:6], 1) // QDCOUNT
 	// ANCOUNT, NSCOUNT, ARCOUNT = 0 (нули)

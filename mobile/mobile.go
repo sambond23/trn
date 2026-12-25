@@ -380,7 +380,7 @@ func StopVpn() {
 	}
 	log.Printf("[Mobile] VPN остановлен")
 	if flt != nil && flt.AdBlockEnabled() {
-		log.Printf("[AdBlock] заблокировано DNS-запросов за сессию: %d", flt.BlockedCount())
+		log.Printf("[AdBlock] заблокировано рекламных запросов за сессию (DNS/DoH): %d", flt.BlockedCount())
 	}
 }
 
