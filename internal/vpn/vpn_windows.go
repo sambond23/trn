@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"log"
 	"net"
+	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -35,6 +36,7 @@ import (
 
 	"trn/internal"
 	"trn/internal/tunnel"
+	"trn/netfilter"
 )
 
 //go:embed wintun_amd64.dll
@@ -45,7 +47,7 @@ const (
 	TunnelType  = "TRN"                  // тип туннеля Wintun
 	ClientIP    = tunnel.DefaultClientIP // виртуальный IP клиента (подсеть шлюза 10.200.0.0/24)
 	ClientMask  = "255.255.255.0"        //
-	DefaultDNS  = "1.1.1.1"              // DNS, уходящий через туннель
+	DefaultDNS  = netfilter.VirtualDNS   // виртуальный DNS (10.200.0.53): NAT на 1.1.1.1 + блокировка рекламы
 	RingSize    = 0x800000               // 8 МиБ ring-буфер Wintun
 
 	// keepAliveInterval — период служебного ICMP-пакета через туннель:
@@ -56,7 +58,17 @@ const (
 
 // Options — настройки VPN-режима.
 type Options struct {
-	DNS string // DNS-сервер, выдаваемый TUN-интерфейсу (пусто = 1.1.1.1)
+	DNS string // DNS-сервер на TUN-интерфейсе (пусто = VirtualDNS 10.200.0.53)
+
+	// AdBlock — блокировать рекламу и трекеры по DNS-запросам (NXDOMAIN локально).
+	AdBlock bool
+	// BypassLocal — трафик к подсетям страны проживания пускать мимо VPN
+	// (напрямую через физический шлюз, с реального IP).
+	BypassLocal bool
+	// LocalCountry — код страны для BypassLocal (ISO 3166-1 alpha-2; пусто = RU).
+	LocalCountry string
+	// CacheDir — каталог кэша списков (реклама, подсети); пусто = кэш пользователя.
+	CacheDir string
 }
 
 // Vpn — активная VPN-сессия (Wintun + маршруты + насосы пакетов).
@@ -79,9 +91,13 @@ type Vpn struct {
 	defaultRouteAdded bool
 	ipv6Sink          bool
 	bypassIPs         []string
+	localRoutes       []netip.Prefix
+
+	filter *netfilter.Filter
 
 	txFirst sync.Once
 	rxFirst sync.Once
+	sendMu  sync.Mutex // сериализует запись в TUN (pumpIn и ответы DNS-фильтра)
 }
 
 // Start поднимает VPN: Wintun-адаптер, маршруты, насосы пакетов. Блокируется
@@ -90,7 +106,19 @@ func Start(ctx context.Context, cli *internal.TRNClient, opts Options) error {
 	if opts.DNS == "" {
 		opts.DNS = DefaultDNS
 	}
+	if opts.LocalCountry == "" {
+		opts.LocalCountry = netfilter.DefaultCountry
+	}
+	if opts.CacheDir == "" {
+		if d, err := os.UserCacheDir(); err == nil {
+			opts.CacheDir = filepath.Join(d, "trn")
+		}
+	}
 	v := &Vpn{cli: cli, opts: opts}
+	v.filter = netfilter.NewFilter(netfilter.Options{CacheDir: opts.CacheDir, AdBlock: opts.AdBlock})
+	v.filter.StartRefresh()
+	log.Printf("[VPN] блокировка рекламы: %v (доменов в списке: %d), обход местных сайтов: %v (%s)",
+		opts.AdBlock, v.filter.DomainCount(), opts.BypassLocal, netfilter.NormalizeCountry(opts.LocalCountry))
 	if err := v.init(); err != nil {
 		v.Cleanup()
 		return err
@@ -112,6 +140,9 @@ func Start(ctx context.Context, cli *internal.TRNClient, opts Options) error {
 	<-ctx.Done()
 	log.Printf("[VPN] отключение, восстанавливаю маршруты...")
 	v.Cleanup()
+	if v.filter != nil {
+		log.Printf("[AdBlock] заблокировано DNS-запросов за сессию: %d", v.filter.BlockedCount())
+	}
 	return nil
 }
 
@@ -212,7 +243,23 @@ func (v *Vpn) addRoutes() error {
 		return fmt.Errorf("default route через %s: %w", AdapterName, err)
 	}
 	v.defaultRouteAdded = true
-	// 3) IPv6: если у физической сети есть IPv6, уводим ::/0 в TUN (пакеты
+	// 3) Местные сайты и сервисы (подсети страны проживания) — напрямую через
+	//    физический шлюз. Более специфичный префикс всегда побеждает default
+	//    route в TUN, поэтому эти адреса уходят в физическую сеть (реальный IP).
+	if v.opts.BypassLocal {
+		prefixes := netfilter.LocalPrefixes(v.opts.LocalCountry, v.opts.CacheDir)
+		netfilter.RefreshLocalPrefixesAsync(v.opts.LocalCountry, v.opts.CacheDir)
+		if len(prefixes) > 0 {
+			added, existing, failed := netfilter.AddPhysicalRoutes(v.physIndex, v.physGateway, prefixes)
+			v.localRoutes = added
+			log.Printf("[VPN] местные сайты (%s): %d подсетей напрямую через физический шлюз (добавлено %d, уже было %d, ошибок %d)",
+				netfilter.NormalizeCountry(v.opts.LocalCountry), len(prefixes), len(added), existing, failed)
+		} else {
+			log.Printf("[VPN] предупреждение: список подсетей страны %q не найден — местные сайты пойдут через VPN (список загружается в фоне, переподключите VPN)",
+				netfilter.NormalizeCountry(v.opts.LocalCountry))
+		}
+	}
+	// 4) IPv6: если у физической сети есть IPv6, уводим ::/0 в TUN (пакеты
 	//    дропаются в pumpOut) — иначе браузер ходил бы по IPv6 мимо VPN.
 	if v.physHasIPv6 {
 		if err := runCmd("netsh", "interface", "ipv6", "add", "route",
@@ -228,6 +275,13 @@ func (v *Vpn) addRoutes() error {
 
 // Cleanup снимает маршруты, завершает сессию и закрывает адаптер. Идемпотентен.
 func (v *Vpn) Cleanup() {
+	if len(v.localRoutes) > 0 {
+		deleted, failed := netfilter.DeletePhysicalRoutes(v.physIndex, v.physGateway, v.localRoutes)
+		if failed > 0 {
+			log.Printf("[VPN] удаление маршрутов местных сайтов: удалено %d, ошибок %d", deleted, failed)
+		}
+		v.localRoutes = nil
+	}
 	if v.defaultRouteAdded {
 		_ = runCmd("netsh", "interface", "ipv4", "delete", "route",
 			"prefix=0.0.0.0/0", "interface="+AdapterName, "store=active")
@@ -284,12 +338,21 @@ func (v *Vpn) pumpOut(ctx context.Context) {
 		if len(ip) < 20 || ip[0]>>4 != 4 {
 			continue // IPv6 и мусор не туннелируем (IPv6 уведён в TUN и дропается)
 		}
-		if err := v.cli.SendTunnelPacket(ip); err != nil {
+		// Блокировка рекламы и NAT виртуального DNS (см. netfilter.Filter):
+		// заблокированный запрос получает локальный NXDOMAIN, не уходя в сеть.
+		out, reply := v.filter.ProcessOutbound(ip)
+		if len(reply) > 0 {
+			v.writeTun(reply)
+		}
+		if len(out) == 0 {
+			continue
+		}
+		if err := v.cli.SendTunnelPacket(out); err != nil {
 			log.Printf("[VPN] отправка пакета в TRN: %v", err)
 			continue
 		}
 		v.txFirst.Do(func() {
-			log.Printf("[VPN] первый IP-пакет ушёл в туннель TRN (%d байт)", len(ip))
+			log.Printf("[VPN] первый IP-пакет ушёл в туннель TRN (%d байт)", len(out))
 		})
 	}
 }
@@ -301,21 +364,33 @@ func (v *Vpn) pumpIn(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case pkt := <-v.cli.TunnelPackets():
+			// Ответы DNS от UpstreamDNS возвращаем приложению от имени VirtualDNS.
+			pkt = v.filter.ProcessInbound(pkt)
 			if len(pkt) == 0 || len(pkt) > wintun.PacketSizeMax {
 				continue
 			}
-			out, err := v.session.AllocateSendPacket(len(pkt))
-			if err != nil {
-				// Кольцо Wintun переполнено — дроп; вложенный TCP ретранслирует.
-				continue
+			if !v.writeTun(pkt) {
+				continue // кольцо Wintun переполнено — дроп; вложенный TCP ретранслирует
 			}
-			copy(out, pkt)
-			v.session.SendPacket(out)
 			v.rxFirst.Do(func() {
 				log.Printf("[VPN] первый IP-пакет пришёл из туннеля TRN (%d байт)", len(pkt))
 			})
 		}
 	}
+}
+
+// writeTun пишет IP-пакет в Wintun. Вызывается из pumpIn и pumpOut (локальные
+// ответы DNS-фильтра), поэтому отправка сериализована sendMu.
+func (v *Vpn) writeTun(pkt []byte) bool {
+	v.sendMu.Lock()
+	defer v.sendMu.Unlock()
+	out, err := v.session.AllocateSendPacket(len(pkt))
+	if err != nil {
+		return false
+	}
+	copy(out, pkt)
+	v.session.SendPacket(out)
+	return true
 }
 
 // pumpKeepAlive держит сессию туннеля в тепле: раз в keepAliveInterval шлёт

@@ -6,19 +6,21 @@ import (
 	"net"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"syscall"
 	"time"
 
 	"trn/internal"
 	"trn/internal/tunnel"
 	"trn/internal/vpn"
+	"trn/netfilter"
 )
 
 // runVPN — VPN-режим: весь трафик системы идёт через TRN (IP-in-TRN + Wintun).
 // Никаких SOCKS5 и ручных настроек прокси: запустил (от администратора) — и
 // браузер/приложения уже в сети TRN. duration > 0 — сессия завершится сама
 // (для автотестов); иначе — до Ctrl+C.
-func runVPN(cfg *internal.Config, duration time.Duration) {
+func runVPN(cfg *internal.Config, duration time.Duration, adBlock, bypassLocal bool, localCountry string) {
 	if err := vpn.EnsureElevated(); err != nil {
 		// Без прав администратора — просим UAC и перезапускаемся сами:
 		// пользователь просто запускает trn.exe --vpn из любой консоли.
@@ -48,7 +50,19 @@ func runVPN(cfg *internal.Config, duration time.Duration) {
 		defer cancel()
 		log.Printf("[VPN] сессия завершится автоматически через %s", duration)
 	}
-	if err := vpn.Start(ctx, cli, vpn.Options{}); err != nil {
+	cacheDir := ""
+	if d, err := os.UserCacheDir(); err == nil {
+		cacheDir = filepath.Join(d, "trn")
+	}
+	opts := vpn.Options{
+		AdBlock:      adBlock,
+		BypassLocal:  bypassLocal,
+		LocalCountry: netfilter.NormalizeCountry(localCountry),
+		CacheDir:     cacheDir,
+	}
+	log.Printf("[VPN] настройки: блокировка рекламы=%v, местные сайты напрямую=%v (страна %s), кэш=%s",
+		opts.AdBlock, opts.BypassLocal, opts.LocalCountry, cacheDir)
+	if err := vpn.Start(ctx, cli, opts); err != nil {
 		fatalErr("[VPN] %v", err)
 	}
 	log.Printf("[VPN] отключено, маршруты восстановлены")

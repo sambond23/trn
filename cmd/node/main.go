@@ -61,13 +61,16 @@ func main() {
 	tunnelIPSelftest := flag.Bool("tunnel-ip-selftest", false, "самопроверка IP-in-TRN туннеля: ICMP-пакет через TRN → exit TUN+NAT → интернет")
 	vpnMode := flag.Bool("vpn", false, "VPN-режим (Windows x64): весь трафик системы через TRN (Wintun TUN); нужны права администратора")
 	vpnDuration := flag.Duration("vpn-duration", 0, "длительность VPN-сессии (0 = до Ctrl+C); удобно для автотестов")
+	adBlock := flag.Bool("adblock", true, "VPN-режим: блокировать рекламу и трекеры (DNS-фильтр, NXDOMAIN)")
+	bypassLocal := flag.Bool("bypass-local", true, "VPN-режим: местные сайты и сервисы — напрямую, с реального IP")
+	localCountry := flag.String("local-country", "RU", "VPN-режим: страна проживания для --bypass-local (ISO 3166-1 alpha-2, напр. RU)")
 	singleNode := flag.Bool("single", false, "режим узла: запустить один узел вместо трёх (по умолчанию — три узла в одном процессе)")
 	flag.Parse()
 
 	cfg := loadConfig(*configPath)
 
 	if *vpnMode {
-		runVPN(cfg, *vpnDuration)
+		runVPN(cfg, *vpnDuration, *adBlock, *bypassLocal, *localCountry)
 		return
 	}
 	if *tunnelIPSelftest {
@@ -313,6 +316,15 @@ func runTunnelHTTP(cfg *internal.Config, target string) {
 // gomobile bind — он требует NDK и проверяется на этапе M3b).
 func runMobileSelftest() {
 	log.Printf("[MobileSelftest] status before connect: %s", mobile.Status())
+
+	// Проверка gomobile-API фильтрации (Android вызывает эти же методы):
+	// настройки VPN и список подсетей страны (для excludeRoute).
+	mobile.ConfigureVpn(true, true, "RU", "")
+	if s := mobile.LocalCIDRs(); s == "" {
+		fatalErr("[MobileSelftest] LocalCIDRs пуст: встроенный список подсетей не загрузился")
+	} else {
+		log.Printf("[MobileSelftest] LocalCIDRs: %d подсетей", strings.Count(s, "\n")+1)
+	}
 
 	if err := mobile.Connect("", ""); err != "" {
 		fatalErr("[MobileSelftest] connect failed: %s\n\nПроверьте доступность seed 2.26.197.80:50051.", err)

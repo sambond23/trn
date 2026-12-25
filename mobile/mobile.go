@@ -23,11 +23,13 @@ import (
 	"log"
 	"net"
 	"os"
+	"strings"
 	"sync"
 	"time"
 
 	"trn/internal"
 	"trn/internal/tunnel"
+	"trn/netfilter"
 )
 
 // State — общее состояние мобильной сессии (один клиент на процесс).
@@ -45,6 +47,11 @@ type State struct {
 	vpnFile *os.File
 	vpnStop chan struct{}
 	vpnOn   bool
+
+	// Настройки VPN (ConfigureVpn): фильтр рекламы/DNS и страна для обхода.
+	vpnFilter   *netfilter.Filter
+	vpnCountry  string
+	vpnCacheDir string
 }
 
 var state = &State{}
@@ -242,6 +249,53 @@ func Disconnect() {
 
 // ---------- VPN: TUN <-> TRN (IP-in-TRN) ----------
 
+// ConfigureVpn задаёт настройки VPN перед StartVpn:
+//   - adBlock — блокировать рекламу и трекеры (DNS-фильтр, локальный NXDOMAIN);
+//   - bypassLocal — местные сайты страны country идут мимо VPN (реальный IP;
+//     на Android Java исключает подсети через VpnService.Builder.excludeRoute);
+//   - cacheDir — каталог кэша списков (filesDir приложения), пусто — без кэша.
+//
+// Список рекламы загружается сразу (кэш или встроенный запасной), обновление
+// из сети идёт в фоне. Вызывать до StartVpn (из фонового потока).
+func ConfigureVpn(adBlock bool, bypassLocal bool, country string, cacheDir string) {
+	country = netfilter.NormalizeCountry(country)
+	flt := netfilter.NewFilter(netfilter.Options{CacheDir: cacheDir, AdBlock: adBlock})
+	flt.StartRefresh()
+	if bypassLocal {
+		netfilter.RefreshLocalPrefixesAsync(country, cacheDir)
+	}
+	state.mu.Lock()
+	state.vpnFilter = flt
+	state.vpnCountry = country
+	state.vpnCacheDir = cacheDir
+	state.mu.Unlock()
+	log.Printf("[Mobile] VPN-настройки: реклама=%v, местные сайты напрямую=%v (%s), доменов в фильтре: %d",
+		adBlock, bypassLocal, country, flt.DomainCount())
+}
+
+// LocalCIDRs возвращает IPv4-подсети страны проживания одной строкой с
+// записями через перевод строки ("a.b.c.d/nn\n...") — gomobile-биндинги Java
+// не поддерживают []string (только []byte), поэтому Java-сторона разбивает
+// строку сама (VpnService.Builder.excludeRoute, API 33+). Пустая строка —
+// встроенных/кэшированных данных для страны нет.
+func LocalCIDRs() string {
+	state.mu.Lock()
+	country, cacheDir := state.vpnCountry, state.vpnCacheDir
+	state.mu.Unlock()
+	if country == "" {
+		country = netfilter.DefaultCountry
+	}
+	prefixes := netfilter.LocalPrefixes(country, cacheDir)
+	if len(prefixes) == 0 {
+		return ""
+	}
+	parts := make([]string, 0, len(prefixes))
+	for _, p := range prefixes {
+		parts = append(parts, p.String())
+	}
+	return strings.Join(parts, "\n")
+}
+
 // StartVpn запускает перекачку IP-пакетов между TUN-интерфейсом Android и
 // сетью TRN (как Wintun-режим на десктопе):
 //
@@ -282,10 +336,17 @@ func StartVpn(fd int, mtu int) string {
 	state.vpnStop = stop
 	state.vpnOn = true
 	cli := state.cli
-	go vpnPumpOut(cli, f, stop, mtu)
-	go vpnPumpIn(cli, f, stop)
+	flt := state.vpnFilter
+	if flt == nil {
+		// StartVpn без ConfigureVpn: блокировка рекламы по встроенному списку.
+		flt = netfilter.NewFilter(netfilter.Options{AdBlock: true})
+		flt.StartRefresh()
+	}
+	go vpnPumpOut(cli, f, stop, mtu, flt)
+	go vpnPumpIn(cli, f, stop, flt)
 	go vpnKeepAlive(cli, stop)
-	log.Printf("[Mobile] VPN запущен: TUN fd=%d, MTU=%d, IP=%s", fd, mtu, tunnel.DefaultClientIP)
+	log.Printf("[Mobile] VPN запущен: TUN fd=%d, MTU=%d, IP=%s, реклама=%v (доменов: %d)",
+		fd, mtu, tunnel.DefaultClientIP, flt.AdBlockEnabled(), flt.DomainCount())
 	return ""
 }
 
@@ -299,6 +360,7 @@ func StopVpn() {
 	}
 	f := state.vpnFile
 	stop := state.vpnStop
+	flt := state.vpnFilter
 	state.vpnOn = false
 	state.vpnFile = nil
 	state.vpnStop = nil
@@ -309,6 +371,9 @@ func StopVpn() {
 		_ = f.Close()
 	}
 	log.Printf("[Mobile] VPN остановлен")
+	if flt != nil && flt.AdBlockEnabled() {
+		log.Printf("[AdBlock] заблокировано DNS-запросов за сессию: %d", flt.BlockedCount())
+	}
 }
 
 // VpnActive сообщает, запущен ли VPN-насос (TUN подключён к сети TRN).
@@ -338,7 +403,9 @@ func vpnStopped(stop chan struct{}) bool {
 }
 
 // vpnPumpOut читает IP-пакеты из TUN (от приложений) и шлёт их через TRN.
-func vpnPumpOut(cli *internal.TRNClient, f *os.File, stop chan struct{}, mtu int) {
+// DNS-запросы предварительно обрабатывает netfilter (блокировка рекламы и
+// NAT виртуального DNS); локальный ответ NXDOMAIN сразу пишется обратно в TUN.
+func vpnPumpOut(cli *internal.TRNClient, f *os.File, stop chan struct{}, mtu int, flt *netfilter.Filter) {
 	bufSize := mtu + 128
 	if bufSize < 2048 {
 		bufSize = 2048
@@ -361,24 +428,35 @@ func vpnPumpOut(cli *internal.TRNClient, f *os.File, stop chan struct{}, mtu int
 		}
 		pkt := make([]byte, n)
 		copy(pkt, buf[:n])
+		out, reply := flt.ProcessOutbound(pkt)
+		if len(reply) > 0 {
+			if _, werr := f.Write(reply); werr != nil && !vpnStopped(stop) {
+				log.Printf("[Mobile] VPN запись DNS-ответа в TUN: %v", werr)
+			}
+		}
+		if len(out) == 0 {
+			continue
+		}
 		if first {
 			first = false
-			log.Printf("[Mobile] VPN: первый IP-пакет из TUN (%d байт) -> TRN", n)
+			log.Printf("[Mobile] VPN: первый IP-пакет из TUN (%d байт) -> TRN", len(out))
 		}
-		if err := cli.SendTunnelPacket(pkt); err != nil {
+		if err := cli.SendTunnelPacket(out); err != nil {
 			log.Printf("[Mobile] VPN отправка пакета в TRN: %v", err)
 		}
 	}
 }
 
 // vpnPumpIn читает IP-пакеты из TRN (ответы exit-шлюза) и пишет их в TUN.
-func vpnPumpIn(cli *internal.TRNClient, f *os.File, stop chan struct{}) {
+// Ответы DNS от UpstreamDNS netfilter подменяет на адрес VirtualDNS.
+func vpnPumpIn(cli *internal.TRNClient, f *os.File, stop chan struct{}, flt *netfilter.Filter) {
 	first := true
 	for {
 		select {
 		case <-stop:
 			return
 		case pkt := <-cli.TunnelPackets():
+			pkt = flt.ProcessInbound(pkt)
 			if len(pkt) < 20 || pkt[0]>>4 != 4 {
 				continue
 			}
