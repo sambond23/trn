@@ -2,6 +2,7 @@ package com.trn.app;
 
 import android.app.AlertDialog;
 import android.content.DialogInterface;
+import android.content.Intent;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
@@ -17,12 +18,19 @@ import androidx.appcompat.app.AppCompatActivity;
 import mobile.Mobile;
 
 /**
- * Настройки TRN: переключатель "Стать узлом TRN" с предупреждением.
+ * Настройки TRN: блокировка рекламы, обход местных сайтов напрямую, выбор
+ * приложений, которые минуют VPN, и переключатель "Стать узлом TRN"
+ * с предупреждением.
+ *
+ * Настройки фильтра применяются при следующем подключении VPN; если VPN
+ * уже работает — пользователь получает подсказку переподключиться.
  */
 public class SettingsActivity extends AppCompatActivity {
 
     private Switch nodeSwitch;
-    private TextView nodeSummary;
+    private Switch adBlockSwitch;
+    private Switch bypassLocalSwitch;
+    private TextView appsCountText;
     /** Подавляет реакцию слушателя при программной установке переключателя. */
     private boolean suppressSwitchCallback = false;
 
@@ -32,11 +40,19 @@ public class SettingsActivity extends AppCompatActivity {
         setContentView(R.layout.activity_settings);
 
         nodeSwitch = findViewById(R.id.nodeSwitch);
-        nodeSummary = findViewById(R.id.nodeSummary);
+        adBlockSwitch = findViewById(R.id.adBlockSwitch);
+        bypassLocalSwitch = findViewById(R.id.bypassLocalSwitch);
+        appsCountText = findViewById(R.id.appsCountText);
+        Button pickAppsButton = findViewById(R.id.pickAppsButton);
         Button backButton = findViewById(R.id.backButton);
 
         // Восстанавливаем реальное состояние из нативного слоя.
         nodeSwitch.setChecked(Mobile.nodeRunning());
+
+        // Настройки фильтра — из SharedPreferences.
+        adBlockSwitch.setChecked(VpnPrefs.isAdBlockEnabled(this));
+        bypassLocalSwitch.setChecked(VpnPrefs.isBypassLocalEnabled(this));
+        updateAppsCount();
 
         nodeSwitch.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
             @Override
@@ -52,12 +68,56 @@ public class SettingsActivity extends AppCompatActivity {
             }
         });
 
+        // Переключатели фильтра: сохраняем сразу; если VPN работает —
+        // подсказываем, что применится оно при переподключении.
+        CompoundButton.OnCheckedChangeListener filterListener =
+                new CompoundButton.OnCheckedChangeListener() {
+            @Override
+            public void onCheckedChanged(CompoundButton buttonView, boolean isChecked) {
+                if (suppressSwitchCallback) {
+                    return;
+                }
+                if (buttonView.getId() == R.id.adBlockSwitch) {
+                    VpnPrefs.setAdBlockEnabled(SettingsActivity.this, isChecked);
+                } else {
+                    VpnPrefs.setBypassLocalEnabled(SettingsActivity.this, isChecked);
+                }
+                if (TrnVpnService.isRunning()) {
+                    Toast.makeText(SettingsActivity.this,
+                            R.string.reconnect_hint, Toast.LENGTH_SHORT).show();
+                }
+            }
+        };
+        adBlockSwitch.setOnCheckedChangeListener(filterListener);
+        bypassLocalSwitch.setOnCheckedChangeListener(filterListener);
+
+        pickAppsButton.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                startActivity(new Intent(SettingsActivity.this, AppPickerActivity.class));
+            }
+        });
+
         backButton.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
                 finish();
             }
         });
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        updateAppsCount();
+    }
+
+    /** Счётчик выбранных приложений «мимо VPN». */
+    private void updateAppsCount() {
+        int n = VpnPrefs.getExcludedAppsCount(this);
+        appsCountText.setText(n > 0
+                ? getString(R.string.apps_count_fmt, n)
+                : getString(R.string.apps_count_none));
     }
 
     private void setSwitchSilently(boolean checked) {

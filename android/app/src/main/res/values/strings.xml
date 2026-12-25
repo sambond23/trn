@@ -19,4 +19,18 @@
     </string>
     <string name="confirm">\u041f\u043e\u043d\u044f\u043b/\u041f\u043e\u043d\u044f\u043b\u043e</string>
     <string name="cancel">\u041e\u0442\u043c\u0435\u043d\u0430</string>
+    <string name="adblock_title">Блокировать рекламу</string>
+    <string name="adblock_summary">Реклама и трекеры блокируются на уровне DNS: запросы к рекламным доменам сразу получают ответ «домен не существует». Настройка применится при следующем подключении VPN.</string>
+    <string name="bypass_title">Местные сайты напрямую</string>
+    <string name="bypass_summary">Подсети вашей страны (Россия) обходят VPN и открываются с вашим настоящим IP. Требуется Android 13 и выше.</string>
+    <string name="apps_title">Приложения мимо VPN</string>
+    <string name="apps_summary">Выбранные приложения работают без VPN-туннеля: они подключаются напрямую через физическую сеть, и местные сервисы не увидят VPN-подключения.</string>
+    <string name="apps_count_fmt">Выбрано: %1$d</string>
+    <string name="apps_count_none">Ничего не выбрано</string>
+    <string name="pick_apps_btn">Выбрать приложения</string>
+    <string name="save_btn">Сохранить</string>
+    <string name="back_btn">Назад</string>
+    <string name="app_picker_title">Приложения мимо VPN</string>
+    <string name="app_picker_empty">Приложения не найдены</string>
+    <string name="reconnect_hint">Настройка применится при следующем подключении VPN</string>
 </resources>
