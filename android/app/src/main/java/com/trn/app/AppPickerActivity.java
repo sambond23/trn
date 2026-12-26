@@ -6,15 +6,17 @@ import android.content.pm.PackageManager;
 import android.content.pm.ResolveInfo;
 import android.graphics.drawable.Drawable;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
 import android.view.LayoutInflater;
 import android.view.View;
 import android.view.ViewGroup;
+import android.widget.AdapterView;
 import android.widget.BaseAdapter;
 import android.widget.Button;
 import android.widget.CheckBox;
 import android.widget.ImageView;
 import android.widget.ListView;
-import android.widget.AdapterView;
 import android.widget.TextView;
 import android.widget.Toast;
 
@@ -31,22 +33,40 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 /**
  * Выбор приложений, которые «не видят» VPN: трафик таких приложений полностью
  * минует VPN-туннель (VpnService.Builder.addDisallowedApplication) — они
  * подключаются напрямую через физическую сеть, и местные сервисы не увидят
- * VPN-подключения. Список — все установленные приложения (с иконкой), TRN сам
- * исключён: он уже минует VPN штатно.
+ * VPN-подключения. Список — все установленные приложения с иконками (TRN сам
+ * исключён: он уже минует VPN штатно).
+ *
+ * ВАЖНО: весь сбор списка (queryIntentActivities + loadLabel + сортировка) и
+ * загрузка иконок выполняются в ФОНОВЫХ потоках. На MIUI каждый binder-вызов
+ * PackageManager (loadLabel/loadIcon) занимает ~10 мс; синхронный сбор ~470
+ * приложений вешал main thread на ~5 с — MIUI убивал экран как ANR.
  */
 public class AppPickerActivity extends AppCompatActivity {
 
-    /** package -> отображаемое имя (LinkedHashMap: порядок вставки = порядок сортировки). */
+    /** package -> отображаемое имя (LinkedHashMap: порядок сортировки). */
     private final Map<String, String> packages = new LinkedHashMap<>();
-    /** package -> иконка приложения (может отсутствовать). */
-    private final Map<String, Drawable> icons = new LinkedHashMap<>();
+    /** Кэш загруженных иконок (package -> drawable). */
+    private final ConcurrentHashMap<String, Drawable> iconCache = new ConcurrentHashMap<>();
+    /** Пакеты, иконки которых уже запрошены (чтобы не дублировать задачи). */
+    private final Set<String> iconPending = ConcurrentHashMap.newKeySet();
+    private ExecutorService worker;
+    private final Handler mainHandler = new Handler(Looper.getMainLooper());
+    private PackageManager pm;
+
+    private String[] pkgs = new String[0];   // пакеты в порядке отображения
+    private String[] labels = new String[0]; // имена в том же порядке
     private boolean[] checked = new boolean[0];
     private ListView listView;
+    private TextView emptyText;
+    private boolean loading = true;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -54,37 +74,18 @@ public class AppPickerActivity extends AppCompatActivity {
         setContentView(R.layout.activity_app_picker);
         setTitle(R.string.app_picker_title);
 
+        pm = getPackageManager();
+        worker = Executors.newFixedThreadPool(2);
+
         listView = findViewById(R.id.appListView);
-        TextView emptyText = findViewById(R.id.emptyText);
+        emptyText = findViewById(R.id.emptyText);
         Button saveButton = findViewById(R.id.saveButton);
         Button cancelButton = findViewById(R.id.cancelButton);
 
-        loadApps();
-        if (packages.isEmpty()) {
-            emptyText.setVisibility(View.VISIBLE);
-            listView.setVisibility(View.GONE);
-        } else {
-            emptyText.setVisibility(View.GONE);
-            listView.setVisibility(View.VISIBLE);
-
-            final Set<String> selected = VpnPrefs.getExcludedApps(this);
-            checked = new boolean[packages.size()];
-            final String[] labels = new String[packages.size()];
-            int i = 0;
-            for (Map.Entry<String, String> e : packages.entrySet()) {
-                labels[i] = e.getValue();
-                checked[i] = selected.contains(e.getKey());
-                i++;
-            }
-            listView.setAdapter(new AppAdapter(labels));
-            listView.setOnItemClickListener(new AdapterView.OnItemClickListener() {
-                @Override
-                public void onItemClick(AdapterView<?> parent, View view, int position, long id) {
-                    checked[position] = !checked[position];
-                    ((CheckBox) view.findViewById(R.id.appCheck)).setChecked(checked[position]);
-                }
-            });
-        }
+        // Пустой список с надписью «Загрузка…» — данные придут из фонового потока.
+        emptyText.setVisibility(View.VISIBLE);
+        emptyText.setText(R.string.app_picker_loading);
+        listView.setVisibility(View.GONE);
 
         saveButton.setOnClickListener(new View.OnClickListener() {
             @Override
@@ -98,15 +99,61 @@ public class AppPickerActivity extends AppCompatActivity {
                 finish();
             }
         });
+
+        // Сбор списка — в фоне (binder-вызовы PackageManager).
+        worker.execute(new Runnable() {
+            @Override
+            public void run() {
+                loadApps();
+                final Set<String> selected = VpnPrefs.getExcludedApps(AppPickerActivity.this);
+                mainHandler.post(new Runnable() {
+                    @Override
+                    public void run() {
+                        onAppsLoaded(selected);
+                    }
+                });
+            }
+        });
+    }
+
+    @Override
+    protected void onDestroy() {
+        super.onDestroy();
+        if (worker != null) {
+            worker.shutdownNow();
+        }
+    }
+
+    /** Заполняет экран списком (вызывается в main thread после фоновой загрузки). */
+    private void onAppsLoaded(Set<String> selected) {
+        loading = false;
+        if (packages.isEmpty()) {
+            emptyText.setText(R.string.app_picker_empty);
+            emptyText.setVisibility(View.VISIBLE);
+            listView.setVisibility(View.GONE);
+            return;
+        }
+        emptyText.setVisibility(View.GONE);
+        listView.setVisibility(View.VISIBLE);
+
+        pkgs = packages.keySet().toArray(new String[0]);
+        labels = packages.values().toArray(new String[0]);
+        checked = new boolean[pkgs.length];
+        for (int i = 0; i < pkgs.length; i++) {
+            checked[i] = selected.contains(pkgs[i]);
+        }
+        listView.setAdapter(new AppAdapter());
+        listView.setOnItemClickListener(new AdapterView.OnItemClickListener() {
+            @Override
+            public void onItemClick(AdapterView<?> parent, View view, int position, long id) {
+                checked[position] = !checked[position];
+                ((CheckBox) view.findViewById(R.id.appCheck)).setChecked(checked[position]);
+            }
+        });
     }
 
     /** Адаптер списка: иконка + имя приложения + чекбокс выбора. */
     private final class AppAdapter extends BaseAdapter {
-        private final String[] labels;
-
-        AppAdapter(String[] labels) {
-            this.labels = labels;
-        }
 
         @Override
         public int getCount() {
@@ -125,29 +172,80 @@ public class AppPickerActivity extends AppCompatActivity {
 
         @Override
         public View getView(int position, View convertView, ViewGroup parent) {
-            View row = convertView != null ? convertView
-                    : LayoutInflater.from(parent.getContext())
-                            .inflate(R.layout.item_app_picker, parent, false);
-            ImageView icon = row.findViewById(R.id.appIcon);
-            TextView name = row.findViewById(R.id.appName);
-            CheckBox check = row.findViewById(R.id.appCheck);
-            String pkg = packages.get(position);
-            Drawable d = pkg != null ? icons.get(pkg) : null;
-            if (d != null) {
-                icon.setImageDrawable(d);
-                icon.setVisibility(View.VISIBLE);
+            View row = convertView;
+            ViewHolder holder;
+            if (row == null) {
+                row = LayoutInflater.from(parent.getContext())
+                        .inflate(R.layout.item_app_picker, parent, false);
+                holder = new ViewHolder(
+                        (ImageView) row.findViewById(R.id.appIcon),
+                        (TextView) row.findViewById(R.id.appName),
+                        (CheckBox) row.findViewById(R.id.appCheck));
+                row.setTag(holder);
             } else {
-                icon.setVisibility(View.GONE);
+                holder = (ViewHolder) row.getTag();
             }
-            name.setText(labels[position]);
-            check.setChecked(checked[position]);
+            final String pkg = pkgs[position];
+            Drawable d = iconCache.get(pkg);
+            holder.icon.setTag(pkg);
+            if (d != null) {
+                holder.icon.setImageDrawable(d);
+            } else {
+                // Заглушка + асинхронная загрузка.
+                holder.icon.setImageResource(android.R.drawable.sym_def_app_icon);
+                scheduleIconLoad(pkg, holder.icon);
+            }
+            holder.name.setText(labels[position]);
+            holder.check.setChecked(checked[position]);
             return row;
         }
     }
 
-    /** Собирает установленные приложения (кроме TRN) с иконками, сортировка по имени. */
+    private static final class ViewHolder {
+        final ImageView icon;
+        final TextView name;
+        final CheckBox check;
+
+        ViewHolder(ImageView icon, TextView name, CheckBox check) {
+            this.icon = icon;
+            this.name = name;
+            this.check = check;
+        }
+    }
+
+    /** Загружает иконку пакета в фоне и ставит её, если строка ещё видна. */
+    private void scheduleIconLoad(final String pkg, final ImageView iconView) {
+        if (!iconPending.add(pkg)) {
+            return; // уже загружается или загружена
+        }
+        worker.execute(new Runnable() {
+            @Override
+            public void run() {
+                Drawable d = null;
+                try {
+                    d = pm.getApplicationIcon(pkg);
+                } catch (Throwable ignored) {
+                    // Иконка недоступна — остаётся заглушка.
+                }
+                if (d == null) {
+                    return;
+                }
+                final Drawable icon = d;
+                iconCache.put(pkg, icon);
+                mainHandler.post(new Runnable() {
+                    @Override
+                    public void run() {
+                        if (pkg.equals(iconView.getTag())) {
+                            iconView.setImageDrawable(icon);
+                        }
+                    }
+                });
+            }
+        });
+    }
+
+    /** Собирает установленные приложения (кроме TRN), сортировка по имени. */
     private void loadApps() {
-        PackageManager pm = getPackageManager();
         Intent launch = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER);
         List<ResolveInfo> resolved = pm.queryIntentActivities(launch, 0);
         List<Map.Entry<String, String>> list = new ArrayList<>();
@@ -160,26 +258,6 @@ public class AppPickerActivity extends AppCompatActivity {
             CharSequence label = ri.loadLabel(pm);
             list.add(new AbstractMap.SimpleEntry<>(pkg,
                     label != null ? label.toString() : pkg));
-            Drawable icon = ri.loadIcon(pm);
-            if (icon != null) {
-                icons.put(pkg, icon);
-            }
-        }
-        // Приложения без launcher-иконки (QUERY_ALL_PACKAGES): берём getInstalledApplications.
-        if (list.size() < 15) {
-            for (ApplicationInfo ai : pm.getInstalledApplications(0)) {
-                String pkg = ai.packageName;
-                if (pkg == null || pkg.equals(getPackageName()) || !seen.add(pkg)) {
-                    continue;
-                }
-                CharSequence label = pm.getApplicationLabel(ai);
-                list.add(new AbstractMap.SimpleEntry<>(pkg,
-                        label != null ? label.toString() : pkg));
-                Drawable icon = pm.getApplicationIcon(ai);
-                if (icon != null) {
-                    icons.put(pkg, icon);
-                }
-            }
         }
         final Collator collator = Collator.getInstance(new Locale("ru"));
         Collections.sort(list, new Comparator<Map.Entry<String, String>>() {
@@ -195,13 +273,14 @@ public class AppPickerActivity extends AppCompatActivity {
 
     /** Сохраняет выбранные пакеты в VpnPrefs и закрывает экран. */
     private void save() {
+        if (loading) {
+            return; // список ещё не загружен — сохранять нечего
+        }
         Set<String> result = new HashSet<>();
-        int i = 0;
-        for (String pkg : packages.keySet()) {
-            if (i < checked.length && checked[i]) {
-                result.add(pkg);
+        for (int i = 0; i < pkgs.length; i++) {
+            if (checked[i]) {
+                result.add(pkgs[i]);
             }
-            i++;
         }
         VpnPrefs.setExcludedApps(this, result);
         if (TrnVpnService.isRunning()) {
