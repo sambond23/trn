@@ -38,3 +38,6 @@ aar_*/
 libs_jni*/
 create_aar.go
 trn-*.zip
+
+# Подписные ключи (не коммитить)
+*.pfx
