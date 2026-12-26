@@ -185,7 +185,7 @@ func offsetListenPort(addr string, delta int) string {
 func runClientMode(cfg *internal.Config, message string, chat bool, wait time.Duration) {
 	cli := internal.NewTRNClient(cfg)
 	if err := cli.Connect(); err != nil {
-		fatalErr("connect: %v\n\nПодсказка: проверьте, что внешний seed 2.26.197.80:50051 доступен.\nЕсли вы в корпоративной сети/VPN — попробуйте отключить другие VPN (VanyaVPN, Outline).", err)
+		fatalErr("connect: %v\n\nПодсказка: проверьте, что внешний seed TRN_SEED_DOMAIN доступен.\nЕсли вы в корпоративной сети/VPN — попробуйте отключить другие VPN (VanyaVPN, Outline).", err)
 	}
 	// ExitCountry может быть пустым — тогда узел выхода выбирается случайно.
 	if _, err := cli.SelectExit(cfg.ExitCountry); err != nil {
@@ -223,7 +223,7 @@ func runClientMode(cfg *internal.Config, message string, chat bool, wait time.Du
 func runTunnelEcho(cfg *internal.Config) {
 	cli := internal.NewTRNClient(cfg)
 	if err := cli.Connect(); err != nil {
-		fatalErr("[TunnelEcho] connect: %v\n\nПроверьте доступность seed 2.26.197.80:50051.", err)
+		fatalErr("[TunnelEcho] connect: %v\n\nПроверьте доступность seed TRN_SEED_DOMAIN.", err)
 	}
 	s, err := cli.OpenStream("echo", 0)
 	if err != nil {
@@ -265,7 +265,7 @@ func runTunnelHTTP(cfg *internal.Config, target string) {
 	}
 	cli := internal.NewTRNClient(cfg)
 	if err := cli.Connect(); err != nil {
-		fatalErr("[TunnelHTTP] connect: %v\n\nПроверьте доступность seed 2.26.197.80:50051.", err)
+		fatalErr("[TunnelHTTP] connect: %v\n\nПроверьте доступность seed TRN_SEED_DOMAIN.", err)
 	}
 	s, err := cli.OpenStream(host, port)
 	if err != nil {
@@ -315,7 +315,7 @@ func runMobileSelftest() {
 	log.Printf("[MobileSelftest] status before connect: %s", mobile.Status())
 
 	if err := mobile.Connect("", ""); err != "" {
-		fatalErr("[MobileSelftest] connect failed: %s\n\nПроверьте доступность seed 2.26.197.80:50051.", err)
+		fatalErr("[MobileSelftest] connect failed: %s\n\nПроверьте доступность seed TRN_SEED_DOMAIN.", err)
 	}
 	log.Printf("[MobileSelftest] connect OK, status: %s", mobile.Status())
 	if mobile.Status() != "connected" {
@@ -345,7 +345,7 @@ func runSocks5Proxy(addr string) {
 		SeedPort:      internal.DefaultSeedPort,
 	})
 	if err := cli.Connect(); err != nil {
-		fatalErr("[Socks5] connect: %v\n\nПроверьте доступность seed 2.26.197.80:50051.", err)
+		fatalErr("[Socks5] connect: %v\n\nПроверьте доступность seed TRN_SEED_DOMAIN.", err)
 	}
 	if _, err := cli.SelectExit(""); err != nil {
 		fatalErr("[Socks5] exit select: %v\n\nВ реестре нет exit-узлов.", err)
@@ -370,7 +370,7 @@ func runSocks5Selftest() {
 		SeedPort:      internal.DefaultSeedPort,
 	})
 	if err := cli.Connect(); err != nil {
-		fatalErr("[Socks5Selftest] connect: %v\n\nПроверьте доступность seed 2.26.197.80:50051.", err)
+		fatalErr("[Socks5Selftest] connect: %v\n\nПроверьте доступность seed TRN_SEED_DOMAIN.", err)
 	}
 	if _, err := cli.SelectExit(""); err != nil {
 		fatalErr("[Socks5Selftest] exit select: %v\n\nВ реестре нет exit-узлов.", err)

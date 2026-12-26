@@ -121,9 +121,12 @@ func (c *TRNClient) Connect() error {
 	go c.recvLoop()
 
 	// Список якорей по приоритету: явная настройка (boot_nodes) →
-	// встроенные домены (аналог fallback directories из Tor) →
-	// встречный порт этой машины → пользовательский seed_domain.
+	// TRN_SEED_DOMAIN → встроенные домены (аналог fallback directories
+	// из Tor) → встречный порт этой машины → пользовательский seed_domain.
 	anchors := append([]string{}, c.bootNodes...)
+	if envSeed := seedDomainFromEnv(); envSeed != "" {
+		anchors = append(anchors, envSeed)
+	}
 	anchors = append(anchors, defaultSeedDomains...)
 	local := net.JoinHostPort("127.0.0.1", strconv.Itoa(c.bootstrapPort))
 	anchors = append(anchors, local)

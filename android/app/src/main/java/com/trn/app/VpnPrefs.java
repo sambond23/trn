@@ -19,8 +19,18 @@ public final class VpnPrefs {
 
     private static final String PREFS = "trn_vpn_prefs";
     private static final String KEY_EXCLUDED_APPS = "excluded_apps";
+    private static final String KEY_SEED = "seed_domain";
 
     private VpnPrefs() {
+    }
+
+    /** Seed-адрес сети TRN (домен или "host:port"); пусто = не задан. */
+    public static String getSeed(Context ctx) {
+        return prefs(ctx).getString(KEY_SEED, "").trim();
+    }
+
+    public static void setSeed(Context ctx, String seed) {
+        prefs(ctx).edit().putString(KEY_SEED, seed.trim()).apply();
     }
 
     private static SharedPreferences prefs(Context ctx) {

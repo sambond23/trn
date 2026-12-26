@@ -8,7 +8,7 @@
 //
 //	// VpnService: TUN-дескриптор передаётся в Go и живёт там
 //	int fd = pfd.detachFd();            // ParcelFileDescriptor от Builder.establish()
-//	String err = Mobile.connect("", ""); // seed из встроенного в бинарник
+//	String err = Mobile.connect("seed.example.net", ""); // seed из TRN_SEED_DOMAIN или аргумента
 //	err = Mobile.startVpn(fd, 1280);    // насосы TUN <-> TRN (IP-in-TRN)
 //	...
 //	Mobile.stopVpn();                   // закрывает TUN fd
@@ -132,7 +132,8 @@ func NodeRunning() bool {
 }
 
 // Connect подключается к сети TRN. seedDomain может быть пустым — тогда
-// используется встроенный в бинарник seed-адрес (defaultSeedDomains).
+// используется TRN_SEED_DOMAIN из окружения (домен или "host:port");
+// вкомпилированных адресов в публичных сборках нет.
 // exitCountry — желаемая страна exit-узла (пусто = любая).
 // Возвращает "" при успехе или текст ошибки (для показа в UI).
 // Блокирует вызывающий поток — вызывать из фонового потока Android.
@@ -398,9 +399,9 @@ func vpnPumpIn(cli *internal.TRNClient, f *os.File, stop chan struct{}) {
 }
 
 // vpnKeepAlive сразу прогревает сессию (чтобы первый пакет приложения не
-// ждал handshake) и раз в 20 минут шлёт служебный ICMP-пакет к exit-шлюзу:
-// узлы продлевают TTL сессии при получении туннельного пакета, поэтому
-// сессия не протухает, пока VPN включён (скользящий TTL, как на Windows).
+// ждал handshake) и раз в 20 секунд шлёт служебный ICMP-пакет к exit-шлюзу:
+// держит NAT-маппинг клиента живым (CGNAT сбрасывает его за 30–120 с)
+// и продлевает TTL сессии на узлах (скользящий TTL, как на Windows).
 func vpnKeepAlive(cli *internal.TRNClient, stop chan struct{}) {
 	gwIP, _, err := net.ParseCIDR(tunnel.DefaultCIDR) // exit-шлюз 10.200.0.1
 	if err != nil {
@@ -421,7 +422,7 @@ func vpnKeepAlive(cli *internal.TRNClient, stop chan struct{}) {
 		}
 	}
 	send() // прогрев сессии
-	ticker := time.NewTicker(20 * time.Minute)
+	ticker := time.NewTicker(20 * time.Second)
 	defer ticker.Stop()
 	for {
 		select {

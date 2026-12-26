@@ -123,7 +123,8 @@ public class TrnVpnService extends VpnService {
             if ("connected".equals(Mobile.status())) {
                 err = "";
             } else {
-                err = Mobile.connect("", "");
+                // Seed из настроек приложения (домен или "host:port").
+                err = Mobile.connect(VpnPrefs.getSeed(this), "");
             }
         } catch (Throwable t) {
             err = "connect: " + t;

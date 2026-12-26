@@ -20,7 +20,7 @@ func runTunnelIPSelftest() {
 		SeedPort:      internal.DefaultSeedPort,
 	})
 	if err := cli.Connect(); err != nil {
-		fatalErr("[TunnelIP] connect: %v\n\nПроверьте доступность seed 2.26.197.80:50051.", err)
+		fatalErr("[TunnelIP] connect: %v\n\nПроверьте доступность seed TRN_SEED_DOMAIN.", err)
 	}
 	exitID, err := cli.SelectExit("")
 	if err != nil {

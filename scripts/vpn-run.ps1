@@ -64,7 +64,7 @@ try {
     $d = Resolve-DnsName example.com -Type A -ErrorAction SilentlyContinue | Where-Object IPAddress | Select-Object -First 1
     if ($d) { $r.Add("example.com: $($d.IPAddress)") } else { $r.Add("example.com: resolve failed") }
 
-    $r.Add("--- client UDP socket (must point to 2.26.197.80) ---")
+    $r.Add("--- client UDP socket ---")
     Get-NetUDPEndpoint -ErrorAction SilentlyContinue | ForEach-Object {
         $owner = Get-Process -Id $_.OwningProcess -ErrorAction SilentlyContinue
         if ($owner -and $owner.ProcessName -eq 'trn') {

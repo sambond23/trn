@@ -30,7 +30,7 @@ func runVPN(cfg *internal.Config, duration time.Duration) {
 	}
 	cli := internal.NewTRNClient(cfg)
 	if err := cli.Connect(); err != nil {
-		fatalErr("[VPN] connect: %v\n\nПодсказка: проверьте, что внешний seed 2.26.197.80:50051 доступен.\nЕсли вы в корпоративной сети/VPN — попробуйте отключить другие VPN (VanyaVPN, Outline).", err)
+		fatalErr("[VPN] connect: %v\n\nПодсказка: проверьте, что внешний seed TRN_SEED_DOMAIN доступен.\nЕсли вы в корпоративной сети/VPN — попробуйте отключить другие VPN (VanyaVPN, Outline).", err)
 	}
 	if _, err := cli.SelectExit(""); err != nil {
 		fatalErr("[VPN] exit select: %v\n\nВ реестре нет exit-узлов. Проверьте, что на сервере запущены все 3 роли (entry/mid/exit).", err)

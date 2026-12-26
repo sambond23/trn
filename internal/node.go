@@ -1354,11 +1354,13 @@ func (n *UniversalNode) joinOnce() {
 	joined := n.hasOtherActiveNodes()
 
 	// 1) Seed: явная настройка (приоритет — seed-зона может указывать
-	// на другую сеть), затем встроенные домены (аналог fallback
-	// directories из Tor)
+	// на другую сеть), затем TRN_SEED_DOMAIN, затем встроенные домены
 	seeds := []string{}
 	if n.seedDomain != "" {
 		seeds = append(seeds, n.seedDomain)
+	}
+	if envSeed := seedDomainFromEnv(); envSeed != "" {
+		seeds = append(seeds, envSeed)
 	}
 	seeds = append(seeds, defaultSeedDomains...)
 	if len(seeds) > 0 && (!joined || time.Since(n.lastSeedResolve) > 5*time.Minute) {
