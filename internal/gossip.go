@@ -14,12 +14,18 @@ import (
 
 const maxGossipPeers = 32
 
+// gossipMaxFails — сколько подряд неудачных синков с пиром, прежде чем
+// считать его мёртвым и убрать из списка. Без этого gossip вечно долбится
+// в пир за CGNAT/Tailscale со сменой адреса (в логах — поток DeadlineExceeded).
+const gossipMaxFails = 3
+
 type Gossip struct {
 	mu       sync.RWMutex
 	nodeID   uint32
 	registry *Registry
 	pins     *PinStore
 	peers    []string // gRPC-адреса пиров
+	fails    map[string]int // подряд неудачных синков по адресу пира
 	stopCh   chan struct{}
 }
 
@@ -29,6 +35,7 @@ func NewGossip(nodeID uint32, reg *Registry, pins *PinStore, bootPeers []string)
 		registry: reg,
 		pins:     pins,
 		peers:    bootPeers,
+		fails:    make(map[string]int),
 		stopCh:   make(chan struct{}),
 	}
 	go g.loop()
@@ -103,14 +110,42 @@ func (g *Gossip) gossipOnce() {
 	resp, err := client.SyncRegistry(ctx, &directory.SyncRequest{NodeId: g.nodeID})
 	if err != nil {
 		log.Printf("[Gossip] sync with %s failed: %v", peerAddr, err)
+		g.noteFail(peerAddr)
 		return
 	}
+	g.noteSuccess(peerAddr)
 	other := NewRegistry()
 	for _, pb := range resp.Nodes {
 		other.AddOrUpdate(FromProto(pb))
 	}
 	g.registry.Merge(other)
 	log.Printf("[Gossip] merged from %s, registry size: %d", peerAddr, len(g.registry.GetAllNodes()))
+}
+
+// noteFail учитывает неудачный синк; после gossipMaxFails подряд пир
+// считается мёртвым и удаляется из списка (появится снова через
+// UpdatePeersFromRegistry, если реестр подтверждает его живость).
+func (g *Gossip) noteFail(addr string) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.fails[addr]++
+	if g.fails[addr] >= gossipMaxFails {
+		for i, p := range g.peers {
+			if p == addr {
+				g.peers = append(g.peers[:i], g.peers[i+1:]...)
+				break
+			}
+		}
+		delete(g.fails, addr)
+		log.Printf("[Gossip] dropped dead peer %s (no syncs for %d tries, total: %d)", addr, gossipMaxFails, len(g.peers))
+	}
+}
+
+// noteSuccess сбрасывает счётчик неудач после удачного синка.
+func (g *Gossip) noteSuccess(addr string) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	delete(g.fails, addr)
 }
 
 func (g *Gossip) AddPeer(addr string) {

@@ -183,11 +183,12 @@ func (b *moduleCore) handleBackward(pkt *Packet) error {
 		if err != nil {
 			return err
 		}
-		if sess.ClientAddr == "" {
+		addr := sess.ClientAddr
+		if addr == "" {
 			return errors.New("client address unknown")
 		}
-		log.Printf("[%s] delivering packet to client at %s", b.role, sess.ClientAddr)
-		return b.dialAndWrite(sess.ClientAddr, pkt.Marshal())
+		log.Printf("[%s] delivering packet to client at %s", b.role, addr)
+		return b.dialAndWrite(addr, pkt.Marshal())
 	}
 	return b.forwardPacket(pos-1, pkt, pkt.Payload, pkt.Flags)
 }
@@ -307,7 +308,7 @@ func (e *EntryModule) HandlePacket(data []byte, src net.Addr) error {
 	case pkt.Flags&FlagReturn != 0:
 		return e.handleBackward(pkt)
 	default:
-		return e.handleData(pkt)
+		return e.handleData(pkt, src)
 	}
 }
 
@@ -333,13 +334,20 @@ func (e *EntryModule) handleHandshake(pkt *Packet, src net.Addr) error {
 	return e.forwardPacket(pos+1, pkt, init.Marshal(), FlagHandshake)
 }
 
-func (e *EntryModule) handleData(pkt *Packet) error {
+func (e *EntryModule) handleData(pkt *Packet, src net.Addr) error {
 	if pkt.HopIndex != 0 {
 		return errors.New("not entry hop")
 	}
 	sess, err := e.store.Get(pkt.SessionID)
 	if err != nil {
 		return err
+	}
+	// Endpoint-роуминг: CGNAT клиента может поменять публичный порт в
+	// любой момент. Каждый пакет клиента — сигнал, что ответы надо слать
+	// на новый адрес; без этого после простоя ответы уходят в старый
+	// (умерший) NAT-маппинг, и связь «теряется» до responseGrace+re-handshake.
+	if addr := src.String(); addr != "" && sess.ClientAddr != addr {
+		_ = e.store.TouchClientAddr(pkt.SessionID, addr)
 	}
 	plain, err := DecryptLayer(sess.Keys[0], pkt.Payload)
 	if err != nil {

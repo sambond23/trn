@@ -51,6 +51,24 @@ func (s *SessionStore) Get(id uint32) (*Session, error) {
 	return sess, nil
 }
 
+// TouchClientAddr обновляет адрес клиента у сессии (endpoint-роуминг,
+// как в WireGuard): домашний CGNAT может поменять публичный порт клиента
+// в любой момент, и каждый его пакет — сигнал «отвечай сюда».
+// Под замком хранилища сериализует запись с остальными мутациями
+// сессии (Expires в Get); при одновременном чтении в handleBackward
+// возможна benign race на одно слово — старые версии кода уже так делали.
+func (s *SessionStore) TouchClientAddr(id uint32, addr string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	sess, ok := s.store[id]
+	if !ok {
+		return errors.New("session not found")
+	}
+	sess.ClientAddr = addr
+	sess.Expires = time.Now().Add(SessionTTL)
+	return nil
+}
+
 // Cleanup удаляет просроченные сессии, возвращает число удалённых.
 func (s *SessionStore) Cleanup(now time.Time) int {
 	s.mu.Lock()

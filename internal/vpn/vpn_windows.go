@@ -49,9 +49,10 @@ const (
 	RingSize    = 0x800000               // 8 МиБ ring-буфер Wintun
 
 	// keepAliveInterval — период служебного ICMP-пакета через туннель:
-	// узлы продлевают TTL сессии (скользящий TTL), пока VPN включён,
-	// даже при простое. Заведомо меньше SessionTTL (1 час).
-	keepAliveInterval = 20 * time.Minute
+	// держит NAT-маппинг клиента живым (CGNAT сбрасывает UDP-маппинг за
+	// 30–120 с!), продлевает TTL сессии на всех узлах и маршрут возврата
+	// на exit (tunnelClientTTL). 20 с — с запасом меньше любого таймаута.
+	keepAliveInterval = 20 * time.Second
 )
 
 // Options — настройки VPN-режима.
@@ -325,13 +326,15 @@ func (v *Vpn) writeTun(pkt []byte) bool {
 	return true
 }
 
-// pumpKeepAlive держит сессию туннеля в тепле: раз в keepAliveInterval шлёт
-// через TRN служебный ICMP-пакет к exit-шлюзу (fire-and-forget). Узлы при
-// получении продлевают TTL сессии (скользящий TTL в SessionStore.Get), поэтому
-// сессия не протухает, пока VPN включён (даже при простое). Ответ (echo reply
-// от шлюза) потребляется pumpIn и игнорируется ОС. Отправка идёт через
-// sendFlagged (сериализован setupMu, immutable-снимок сессии) — безопасно
-// параллельно с pumpOut.
+// pumpKeepAlive держит NAT-маппинг и сессию в тепле: раз в keepAliveInterval
+// шлёт через TRN служебный ICMP-пакет к exit-шлюзу (fire-and-forget).
+// Это критично: CGNAT сбрасывает UDP-маппинг за 30–120 с простоя, поэтому
+// keepalive короче любого таймаута. Узлы при получении продлевают TTL
+// сессии (скользящий TTL в SessionStore.Get), а exit — маршрут возврата
+// (tunnelClientTTL), поэтому сессия не протухает, пока VPN включён (даже
+// при простое). Ответ (echo reply от шлюза) потребляется pumpIn и игнорируется
+// ОС. Отправка идёт через sendFlagged (сериализован setupMu, immutable-снимок
+// сессии) — безопасно параллельно с pumpOut.
 func (v *Vpn) pumpKeepAlive(ctx context.Context) {
 	gwIP, _, err := net.ParseCIDR(tunnel.DefaultCIDR) // exit-шлюз (10.200.0.1)
 	if err != nil {
