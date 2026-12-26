@@ -8,6 +8,8 @@ import (
 	"os"
 	"strconv"
 	"strings"
+
+	"trn/internal/build"
 )
 
 // defaultSeedDomains — встроенные seed-адреса, аналог "fallback directories"
@@ -19,10 +21,31 @@ import (
 // Порядок поиска: seed_domain из конфига / TRN_SEED_DOMAIN → встроенные
 // адреса → встречный порт своей машины.
 //
-// Вкомпилированных адресов нет: публичные сборки не содержат адресов
-// чужих серверов. Пользователь задаёт seed сам — переменной окружения
-// TRN_SEED_DOMAIN или seed_domain в конфиге.
-var defaultSeedDomains = []string{}
+// Seed вкомпилирован ЗАШИФРОВАННЫМ: в исходниках IP-адреса нет
+// (defaultSeedDomains пуст), а в релизной сборке он подставляется из
+// seed.txt скриптом scripts/gen-build-secrets.ps1, шифруется
+// (internal.SecretBoxEncrypt) и расшифровывается init() ниже. В git
+// попадают только пустые константы (internal/build/{salt,seed_blob}.go
+// в .gitignore) — dev-сборка без seed штатна.
+var defaultSeedDomains = loadEmbeddedSeed()
+
+// loadEmbeddedSeed расшифровывает вкомпилированный seed-адрес из
+// build.SeedBlob. Пустой blob (dev-сборка) → пустой список.
+func loadEmbeddedSeed() []string {
+	if len(build.SeedBlob) == 0 {
+		return nil
+	}
+	plain, err := SecretBoxDecrypt(build.BuildSalt, build.SeedBlob)
+	if err != nil {
+		log.Printf("[Seed] не удалось расшифровать вкомпилированный seed: %v", err)
+		return nil
+	}
+	s := strings.TrimSpace(string(plain))
+	if s == "" {
+		return nil
+	}
+	return []string{s}
+}
 
 // seedDomainFromEnv — seed из переменной окружения TRN_SEED_DOMAIN
 // (домен или список "host:port" через запятую). Добавляется в приоритете

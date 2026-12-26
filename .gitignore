@@ -41,3 +41,9 @@ trn-*.zip
 
 # Подписные ключи (не коммитить)
 *.pfx
+
+# Секреты сборки: seed-адрес и зашифрованный blob (не коммитить).
+# Генерятся scripts/gen-build-secrets.ps1 из локального seed.txt.
+seed.txt
+internal/build/salt.go
+internal/build/seed_blob.go
