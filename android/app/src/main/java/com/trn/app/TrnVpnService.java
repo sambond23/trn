@@ -7,7 +7,6 @@ import android.app.PendingIntent;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
-import android.net.IpPrefix;
 import android.net.VpnService;
 import android.os.Build;
 import android.os.Handler;
@@ -16,8 +15,6 @@ import android.os.ParcelFileDescriptor;
 import android.util.Log;
 
 import java.io.IOException;
-import java.net.InetAddress;
-import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import mobile.Mobile;
@@ -30,14 +27,10 @@ import mobile.Mobile;
  * в сеть TRN (IP-in-TRN) на exit-шлюз, ответы приходят обратно и пишутся в
  * TUN. IPv6-трафик уводится в TUN и дропается в Go — защита от утечек.
  *
- * DNS: приложениям выдаётся виртуальный DNS 10.200.0.53
- * (netfilter.VirtualDNS) — Go-ядро NAT-ит запросы к нему на 1.1.1.1 через
- * TRN и возвращает ответы от имени этого адреса; при включённой блокировке
- * рекламы запросы к рекламным доменам получают локальный NXDOMAIN.
+ * DNS: приложениям выдаётся обычный DNS 1.1.1.1 (запросы идут через TRN
+ * на exit-шлюз, который резолвит их в интернет).
  *
- * Местные сайты страны проживания: подсети исключаются из VPN-маршрутов
- * через Builder.excludeRoute (Android 13+) и идут напрямую с настоящим IP.
- * Кроме того, выбранные пользователем приложения полностью минуют VPN
+ * Выбранные пользователем приложения полностью минуют VPN
  * (Builder.addDisallowedApplication) — их трафик не входит в туннель, и
  * местные сервисы не увидят VPN-подключения.
  *
@@ -68,12 +61,10 @@ public class TrnVpnService extends VpnService {
     /** IPv6-адрес-заглушка: IPv6 уходит в TUN и дропается (нет утечки мимо VPN). */
     private static final String CLIENT_IPV6 = "fd00:1::2";
     /**
-     * Виртуальный DNS-сервер (netfilter.VirtualDNS): приложения шлют DNS-запросы
-     * сюда, Go-ядро NAT-ит их на 1.1.1.1 через TRN и возвращает ответы от имени
-     * этого адреса. Заменён на 10.200.0.53 вместо 1.1.1.1, чтобы весь DNS шёл
-     * через фильтр (блокировка рекламы) и не утекал мимо TRN.
+     * DNS-сервер, выдаваемый TUN: обычный 1.1.1.1 — запросы идут через TRN
+     * на exit-шлюз, который резолвит их в интернет (без фильтрации).
      */
-    private static final String DNS = "10.200.0.53";
+    private static final String DNS = "1.1.1.1";
 
     private static volatile boolean running = false;
 
@@ -122,13 +113,11 @@ public class TrnVpnService extends VpnService {
     }
 
     /**
-     * Фоновый поток: настройки фильтра в Go-ядре, подключение к сети TRN,
-     * затем поднятие TUN (тоже здесь: builder/excludeRoute/establish —
-     * binder-вызовы, работают из любого потока; на главном потоке они
-     * замораживали интерфейс при большом списке маршрутов).
+     * Фоновый поток: подключение к сети TRN, затем поднятие TUN
+     * (тоже здесь: builder/establish — binder-вызовы, работают из любого
+     * потока; на главном потоке они замораживали интерфейс).
      */
     private void connectAndEstablish(final int seq) {
-        configureGoKernel();
         String err;
         try {
             if ("connected".equals(Mobile.status())) {
@@ -154,49 +143,16 @@ public class TrnVpnService extends VpnService {
         establishTun(seq);
     }
 
-    /**
-     * Задаёт Go-ядру настройки VPN-фильтра (фоновый поток, до Connect):
-     * блокировка рекламы, обход местных сайтов, каталог кэша списков.
-     * Списки загружаются сразу (кэш или встроенный запасной), обновление — в фоне.
-     */
-    private void configureGoKernel() {
-        long t0 = System.currentTimeMillis();
-        try {
-            Mobile.configureVpn(
-                    VpnPrefs.isAdBlockEnabled(this),
-                    VpnPrefs.isBypassLocalEnabled(this),
-                    VpnPrefs.getLocalCountry(this),
-                    getFilesDir().getAbsolutePath());
-            Log.i(TAG, "Go-ядро настроено за " + (System.currentTimeMillis() - t0) + " мс");
-        } catch (Throwable t) {
-            Log.w(TAG, "configureVpn: " + t);
-        }
-    }
-
     /** Фоновый поток: создаёт TUN (VpnService.Builder) и передаёт fd в Go-ядро. */
     private void establishTun(final int seq) {
         ParcelFileDescriptor pfd = null;
         try {
             long t0 = System.currentTimeMillis();
-            pfd = establishBuilder(true);
+            pfd = establishBuilder();
             Log.i(TAG, "TUN поднят за " + (System.currentTimeMillis() - t0) + " мс");
         } catch (Throwable t) {
-            // Слишком много маршрутов для binder-транзакции и т.п.: повторяем
-            // без исключений местных подсетей (VPN работает, местные сайты
-            // идут через туннель).
-            Log.w(TAG, "TUN с исключениями не поднялся, пробую без них: " + t);
-            if (pfd != null) {
-                try {
-                    pfd.close();
-                } catch (IOException ignored) {
-                }
-            }
-            try {
-                pfd = establishBuilder(false);
-            } catch (Throwable t2) {
-                fail(seq, "VPN: " + t2);
-                return;
-            }
+            fail(seq, "VPN: " + t);
+            return;
         }
         if (pfd == null) {
             fail(seq, "Не удалось создать VPN-интерфейс: нет разрешения VpnService");
@@ -228,12 +184,8 @@ public class TrnVpnService extends VpnService {
         }
     }
 
-    /**
-     * Создаёт TUN через VpnService.Builder. При withLocalExclusions=true
-     * добавляет исключение местных подсетей из VPN-маршрутов
-     * (Builder.excludeRoute, Android 13+).
-     */
-    private ParcelFileDescriptor establishBuilder(boolean withLocalExclusions) {
+    /** Создаёт TUN через VpnService.Builder и возвращает его дескриптор. */
+    private ParcelFileDescriptor establishBuilder() {
         Builder b = new Builder();
         b.setSession("TRN");
         b.setMtu(MTU);
@@ -257,62 +209,7 @@ public class TrnVpnService extends VpnService {
                 Log.w(TAG, "addDisallowedApplication(" + pkg + "): " + e);
             }
         }
-        if (withLocalExclusions) {
-            addLocalExclusions(b);
-        }
         return b.establish();
-    }
-
-    /**
-     * Исключает подсети страны проживания из VPN-маршрутов через
-     * Builder.excludeRoute (Android 13+): трафик к этим подсетям идёт
-     * напрямую через физическую сеть с настоящим IP, мимо туннеля.
-     */
-    private void addLocalExclusions(Builder b) {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
-            Log.i(TAG, "excludeRoute недоступен (Android ниже 13): местные сайты пойдут через VPN");
-            return;
-        }
-        if (!VpnPrefs.isBypassLocalEnabled(this)) {
-            Log.i(TAG, "Обход местных сайтов выключен в настройках");
-            return;
-        }
-        long t0 = System.currentTimeMillis();
-        String data;
-        try {
-            data = Mobile.localCIDRs();
-        } catch (Throwable t) {
-            Log.w(TAG, "localCIDRs: " + t);
-            return;
-        }
-        if (data == null || data.isEmpty()) {
-            Log.w(TAG, "Список местных подсетей пуст: обход недоступен");
-            return;
-        }
-        // gomobile не поддерживает []string: LocalCIDRs отдаёт подсети
-        // одной строкой, разделённой переводами строк.
-        String[] cidrs = data.split("\n");
-        int added = 0;
-        int failed = 0;
-        for (String cidr : cidrs) {
-            try {
-                // IpPrefix.valueOf в SDK нет — парсим "a.b.c.d/nn" вручную.
-                int slash = cidr.indexOf('/');
-                if (slash <= 0) {
-                    failed++;
-                    continue;
-                }
-                InetAddress addr = InetAddress.getByName(cidr.substring(0, slash));
-                int len = Integer.parseInt(cidr.substring(slash + 1));
-                b.excludeRoute(new IpPrefix(addr, len));
-                added++;
-            } catch (Throwable t) {
-                failed++;
-            }
-        }
-        Log.i(TAG, "excludeRoute: добавлено " + added + " из " + cidrs.length
-                + " подсетей" + (failed > 0 ? ", ошибок: " + failed : "")
-                + " за " + (System.currentTimeMillis() - t0) + " мс");
     }
 
     /** Ошибка подключения/запуска VPN: уведомляем UI и останавливаем сервис. */

@@ -13,11 +13,7 @@ import (
 
 // Options — настройки VPN-режима.
 type Options struct {
-	DNS          string
-	AdBlock      bool
-	BypassLocal  bool
-	LocalCountry string
-	CacheDir     string
+	DNS string
 }
 
 // Start на неподдерживаемых платформах возвращает ошибку.

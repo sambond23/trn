@@ -18,18 +18,12 @@ import androidx.appcompat.app.AppCompatActivity;
 import mobile.Mobile;
 
 /**
- * Настройки TRN: блокировка рекламы, обход местных сайтов напрямую, выбор
- * приложений, которые минуют VPN, и переключатель "Стать узлом TRN"
- * с предупреждением.
- *
- * Настройки фильтра применяются при следующем подключении VPN; если VPN
- * уже работает — пользователь получает подсказку переподключиться.
+ * Настройки TRN: выбор приложений, которые минуют VPN, и переключатель
+ * "Стать узлом TRN" с предупреждением.
  */
 public class SettingsActivity extends AppCompatActivity {
 
     private Switch nodeSwitch;
-    private Switch adBlockSwitch;
-    private Switch bypassLocalSwitch;
     private TextView appsCountText;
     /** Подавляет реакцию слушателя при программной установке переключателя. */
     private boolean suppressSwitchCallback = false;
@@ -40,8 +34,6 @@ public class SettingsActivity extends AppCompatActivity {
         setContentView(R.layout.activity_settings);
 
         nodeSwitch = findViewById(R.id.nodeSwitch);
-        adBlockSwitch = findViewById(R.id.adBlockSwitch);
-        bypassLocalSwitch = findViewById(R.id.bypassLocalSwitch);
         appsCountText = findViewById(R.id.appsCountText);
         Button pickAppsButton = findViewById(R.id.pickAppsButton);
         Button backButton = findViewById(R.id.backButton);
@@ -49,9 +41,6 @@ public class SettingsActivity extends AppCompatActivity {
         // Восстанавливаем реальное состояние из нативного слоя.
         nodeSwitch.setChecked(Mobile.nodeRunning());
 
-        // Настройки фильтра — из SharedPreferences.
-        adBlockSwitch.setChecked(VpnPrefs.isAdBlockEnabled(this));
-        bypassLocalSwitch.setChecked(VpnPrefs.isBypassLocalEnabled(this));
         updateAppsCount();
 
         nodeSwitch.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
@@ -67,29 +56,6 @@ public class SettingsActivity extends AppCompatActivity {
                 }
             }
         });
-
-        // Переключатели фильтра: сохраняем сразу; если VPN работает —
-        // подсказываем, что применится оно при переподключении.
-        CompoundButton.OnCheckedChangeListener filterListener =
-                new CompoundButton.OnCheckedChangeListener() {
-            @Override
-            public void onCheckedChanged(CompoundButton buttonView, boolean isChecked) {
-                if (suppressSwitchCallback) {
-                    return;
-                }
-                if (buttonView.getId() == R.id.adBlockSwitch) {
-                    VpnPrefs.setAdBlockEnabled(SettingsActivity.this, isChecked);
-                } else {
-                    VpnPrefs.setBypassLocalEnabled(SettingsActivity.this, isChecked);
-                }
-                if (TrnVpnService.isRunning()) {
-                    Toast.makeText(SettingsActivity.this,
-                            R.string.reconnect_hint, Toast.LENGTH_SHORT).show();
-                }
-            }
-        };
-        adBlockSwitch.setOnCheckedChangeListener(filterListener);
-        bypassLocalSwitch.setOnCheckedChangeListener(filterListener);
 
         pickAppsButton.setOnClickListener(new View.OnClickListener() {
             @Override
