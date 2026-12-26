@@ -445,50 +445,6 @@ func runningDriverVersion() uint32 {
 	return v
 }
 
-// physicalDefaultRoute находит физический маршрут по умолчанию (не TRN):
-// ifIndex и шлюз. Использует PowerShell (Get-NetRoute).
-func physicalDefaultRoute() (int, string, error) {
-	const script = `$r = Get-NetRoute -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue | Where-Object { $_.NextHop -ne '0.0.0.0' -and $_.InterfaceAlias -ne 'TRN' } | Sort-Object RouteMetric | Select-Object -First 1; if ($r) { "$($r.ifIndex)|$($r.NextHop)" }`
-	out, err := ps(script)
-	if err != nil {
-		return 0, "", err
-	}
-	parts := strings.Split(strings.TrimSpace(out), "|")
-	if len(parts) != 2 {
-		return 0, "", fmt.Errorf("неожиданный ответ: %q", out)
-	}
-	idx, err := strconv.Atoi(parts[0])
-	if err != nil {
-		return 0, "", fmt.Errorf("ifIndex %q: %w", parts[0], err)
-	}
-	return idx, parts[1], nil
-}
-
-// hasPhysicalIPv6 сообщает, есть ли в системе физический IPv6 default route.
-func hasPhysicalIPv6() bool {
-	const script = `Get-NetRoute -DestinationPrefix '::/0' -ErrorAction SilentlyContinue | Where-Object { $_.InterfaceAlias -ne 'TRN' -and $_.NextHop -ne '::' } | Select-Object -First 1 | ForEach-Object { $_.ifIndex }`
-	out, err := ps(script)
-	return err == nil && strings.TrimSpace(out) != ""
-}
-
-// adapterIfIndex возвращает ifIndex интерфейса с именем AdapterName.
-func adapterIfIndex() (int, error) {
-	out, err := ps(`$a = Get-NetAdapter -Name '` + AdapterName + `' -ErrorAction SilentlyContinue | Select-Object -First 1; if ($a) { $a.ifIndex }`)
-	if err != nil {
-		return 0, err
-	}
-	return strconv.Atoi(strings.TrimSpace(out))
-}
-
-func ps(script string) (string, error) {
-	cmd := exec.Command("powershell", "-NoProfile", "-NonInteractive", "-Command", script)
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		return "", fmt.Errorf("powershell: %w: %s", err, strings.TrimSpace(string(out)))
-	}
-	return string(out), nil
-}
-
 func runCmd(name string, args ...string) error {
 	cmd := exec.Command(name, args...)
 	out, err := cmd.CombinedOutput()
