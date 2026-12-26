@@ -30,9 +30,4 @@
     <string name="app_picker_empty">Приложения не найдены</string>
     <string name="app_picker_loading">Загрузка приложений…</string>
     <string name="reconnect_hint">Настройка применится при следующем подключении VPN</string>
-    <string name="seed_title">Seed-сервер сети</string>
-    <string name="seed_summary">Адрес seed-сервера TRN: домен (seed.example.net) или "IP:порт". Без seed-сервера приложение не сможет подключиться к сети.</string>
-    <string name="seed_hint">seed.example.net или 203.0.113.10:50051</string>
-    <string name="seed_saved">Seed-сервер сохранён</string>
-    <string name="seed_empty">Укажите адрес seed-сервера</string>
 </resources>

@@ -123,8 +123,9 @@ public class TrnVpnService extends VpnService {
             if ("connected".equals(Mobile.status())) {
                 err = "";
             } else {
-                // Seed из настроек приложения (домен или "host:port").
-                err = Mobile.connect(VpnPrefs.getSeed(this), "");
+                // Seed вкомпилирован в сборку (зашифрованный); пустой аргумент
+                // = использовать встроенный seed из TRN_SEED_DOMAIN/binary.
+                err = Mobile.connect("", "");
             }
         } catch (Throwable t) {
             err = "connect: " + t;
