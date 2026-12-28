@@ -125,7 +125,9 @@ public class TrnVpnService extends VpnService {
             } else {
                 // Seed вкомпилирован в сборку (зашифрованный); пустой аргумент
                 // = использовать встроенный seed из TRN_SEED_DOMAIN/binary.
-                err = Mobile.connect("", "");
+                // exitCountry — выбранная пользователем страна (пусто = любая).
+                String exitCountry = VpnPrefs.getExitCountry(this);
+                err = Mobile.connect("", exitCountry);
             }
         } catch (Throwable t) {
             err = "connect: " + t;

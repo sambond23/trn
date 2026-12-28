@@ -26,6 +26,7 @@ public class SettingsActivity extends AppCompatActivity {
 
     private Switch nodeSwitch;
     private TextView appsCountText;
+    private TextView exitCountryText;
     /** Подавляет реакцию слушателя при программной установке переключателя. */
     private boolean suppressSwitchCallback = false;
 
@@ -36,13 +37,16 @@ public class SettingsActivity extends AppCompatActivity {
 
         nodeSwitch = findViewById(R.id.nodeSwitch);
         appsCountText = findViewById(R.id.appsCountText);
+        exitCountryText = findViewById(R.id.exitCountryText);
         Button pickAppsButton = findViewById(R.id.pickAppsButton);
+        Button pickExitCountryButton = findViewById(R.id.pickExitCountryButton);
         Button backButton = findViewById(R.id.backButton);
 
         // Восстанавливаем реальное состояние из нативного слоя.
         nodeSwitch.setChecked(Mobile.nodeRunning());
 
         updateAppsCount();
+        updateExitCountry();
 
         nodeSwitch.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
             @Override
@@ -65,6 +69,13 @@ public class SettingsActivity extends AppCompatActivity {
             }
         });
 
+        pickExitCountryButton.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                showExitCountryPicker();
+            }
+        });
+
         backButton.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
@@ -77,6 +88,7 @@ public class SettingsActivity extends AppCompatActivity {
     protected void onResume() {
         super.onResume();
         updateAppsCount();
+        updateExitCountry();
     }
 
     /** Счётчик выбранных приложений «мимо VPN». */
@@ -85,6 +97,42 @@ public class SettingsActivity extends AppCompatActivity {
         appsCountText.setText(n > 0
                 ? getString(R.string.apps_count_fmt, n)
                 : getString(R.string.apps_count_none));
+    }
+
+    /** Отображение выбранной страны exit-узла. */
+    private void updateExitCountry() {
+        String country = VpnPrefs.getExitCountry(this);
+        String display = country.isEmpty() ? getString(R.string.exit_country_any) : country;
+        exitCountryText.setText(getString(R.string.exit_country_current, display));
+    }
+
+    /** Диалог выбора страны exit-узла. */
+    private void showExitCountryPicker() {
+        final String[] countries = {"", "RU", "NL", "DE", "US", "FI", "SE", "CH"};
+        final String[] countryNames = {
+                getString(R.string.exit_country_any),
+                "Россия (RU)",
+                "Нидерланды (NL)",
+                "Германия (DE)",
+                "США (US)",
+                "Финляндия (FI)",
+                "Швеция (SE)",
+                "Швейцария (CH)"
+        };
+
+        new AlertDialog.Builder(this)
+                .setTitle(R.string.exit_country_title)
+                .setItems(countryNames, new DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(DialogInterface dialog, int which) {
+                        VpnPrefs.setExitCountry(SettingsActivity.this, countries[which]);
+                        updateExitCountry();
+                        Toast.makeText(SettingsActivity.this,
+                                getString(R.string.reconnect_hint), Toast.LENGTH_LONG).show();
+                    }
+                })
+                .setNegativeButton(R.string.cancel, null)
+                .show();
     }
 
     private void setSwitchSilently(boolean checked) {

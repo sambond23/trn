@@ -19,6 +19,7 @@ public final class VpnPrefs {
 
     private static final String PREFS = "trn_vpn_prefs";
     private static final String KEY_EXCLUDED_APPS = "excluded_apps";
+    private static final String KEY_EXIT_COUNTRY = "exit_country";
 
     private VpnPrefs() {
     }
@@ -39,5 +40,14 @@ public final class VpnPrefs {
 
     public static int getExcludedAppsCount(Context ctx) {
         return prefs(ctx).getStringSet(KEY_EXCLUDED_APPS, Collections.<String>emptySet()).size();
+    }
+
+    /** Желаемая страна exit-узла (пусто = любая). */
+    public static String getExitCountry(Context ctx) {
+        return prefs(ctx).getString(KEY_EXIT_COUNTRY, "");
+    }
+
+    public static void setExitCountry(Context ctx, String country) {
+        prefs(ctx).edit().putString(KEY_EXIT_COUNTRY, country).apply();
     }
 }

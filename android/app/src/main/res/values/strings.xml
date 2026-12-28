@@ -30,4 +30,9 @@
     <string name="app_picker_empty">Приложения не найдены</string>
     <string name="app_picker_loading">Загрузка приложений…</string>
     <string name="reconnect_hint">Настройка применится при следующем подключении VPN</string>
+    <string name="exit_country_title">\u0421\u0442\u0440\u0430\u043d\u0430 exit-\u0443\u0437\u043b\u0430</string>
+    <string name="exit_country_summary">\u0412\u044b\u0431\u0435\u0440\u0438\u0442\u0435 \u0441\u0442\u0440\u0430\u043d\u0443 \u0434\u043b\u044f exit-\u0443\u0437\u043b\u0430 TRN (\u043f\u0443\u0441\u0442\u043e = \u043b\u044e\u0431\u0430\u044f)</string>
+    <string name="pick_exit_country_btn">\u0412\u044b\u0431\u0440\u0430\u0442\u044c \u0441\u0442\u0440\u0430\u043d\u0443</string>
+    <string name="exit_country_current">\u0422\u0435\u043a\u0443\u0449\u0430\u044f: %1$s</string>
+    <string name="exit_country_any">\u041b\u044e\u0431\u0430\u044f</string>
 </resources>

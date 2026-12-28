@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"log"
 	"net"
-	"sort"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -28,11 +27,6 @@ const (
 	RoleExit  NodeRole = "exit"
 	RoleIdle  NodeRole = "idle"
 )
-
-// minNodesForRoles — захардкоженный кворум: маршруту нужны три разных
-// узла (entry/mid/exit), поэтому роли назначаются только когда в сети
-// не меньше трёх активных узлов. Меньше — узел ждёт подключения новых.
-const minNodesForRoles = 3
 
 // ---------- Module interface ----------
 
@@ -1033,7 +1027,6 @@ type UniversalNode struct {
 	dataAddr        string       // фактический публичный адрес трафика
 	publicHost      string       // хост для анонса в реестре
 	bootstrapPort   int          // встречный порт сети на машине
-	minNodes        int          // минимум активных узлов для назначения ролей
 	holdsBootstrap  atomic.Bool
 	bsMu            sync.Mutex
 	bootstrapLis    net.Listener
@@ -1154,7 +1147,6 @@ func NewUniversalNode(cfg *Config) *UniversalNode {
 		dataAddr:      dataAddr,
 		publicHost:    publicHost,
 		bootstrapPort: cfg.BootstrapPort,
-		minNodes:      minNodesForRoles,
 		seedDomain:    cfg.SeedDomain,
 		seedPort:      cfg.SeedPort,
 		pulledFrom:    make(map[string]bool),
@@ -1175,8 +1167,8 @@ func NewUniversalNode(cfg *Config) *UniversalNode {
 		return map[string]any{"node_id": node.nodeID, "role": string(role)}
 	})
 	directory.RegisterDirectoryServer(grpcSrv, node)
-	log.Printf("[Node %d] listening: grpc=%s data=%s (host=%s, bootstrap port=%d, quorum=%d nodes)",
-		node.nodeID, node.grpcAddr, node.dataAddr, publicHost, node.bootstrapPort, node.minNodes)
+	log.Printf("[Node %d] listening: grpc=%s data=%s (host=%s, bootstrap port=%d)",
+		node.nodeID, node.grpcAddr, node.dataAddr, publicHost, node.bootstrapPort)
 	isNAT := cfg.PublicAddr == "" && unreachableFromInternet(publicHost)
 	if isNAT && node.dataConn != nil {
 		// UDP hole punching: публичный эндпоинт будет найден через STUN у публичных пиров
@@ -1210,12 +1202,14 @@ func (n *UniversalNode) Start() error {
 	// Gossip: синхронизация реестра между всеми узлами
 	n.gossip = NewGossip(n.nodeID, n.registry, n.pins, []string{})
 
-	// Роль: вручную — сразу; иначе ждём кворума min_nodes
+	// Роль задаётся только явно через initial_role в конфиге.
+	// Автоназначение ролей убрано — 1 сервер = 3 подузла (entry/mid/exit)
+	// в одном процессе, роли жёстко по позиции.
 	if n.initialRole != "" {
-		log.Printf("[Node %d] manually activating role: %s", n.nodeID, n.initialRole)
+		log.Printf("[Node %d] activating role: %s", n.nodeID, n.initialRole)
 		n.ActivateRole(NodeRole(n.initialRole))
 	} else {
-		go n.roleWaitLoop()
+		log.Printf("[Node %d] no initial_role set, node idle (set initial_role: entry/mid/exit in config)", n.nodeID)
 	}
 
 	n.balancer = NewBalancer(n.nodeID, n.registry, n.maxLoad, func(role string) error {
@@ -1229,7 +1223,6 @@ func (n *UniversalNode) Start() error {
 	go n.joinLoop()
 	go n.announcerLoop()
 	go n.syncLoop()
-	go n.roleGuardLoop()
 	go n.rotationLoop(n.keyRotation)
 	return nil
 }
@@ -1422,99 +1415,6 @@ func (n *UniversalNode) isSelfAddr(addr string) bool {
 		return true
 	}
 	return host == n.publicHost
-}
-
-// ---------- Ожидание кворума и назначение ролей ----------
-
-// roleWaitLoop — роли назначаются, когда в сети наберётся minNodes
-// активных узлов (включая себя). До этого узел работает как есть:
-// слушает, отдаёт реестр, может держать bootstrap-порт, но роль не
-// занимает. Если узлов мало — ждёт подключения новых.
-func (n *UniversalNode) roleWaitLoop() {
-	ticker := time.NewTicker(5 * time.Second)
-	defer ticker.Stop()
-	lastLogged := -1
-	for range ticker.C {
-		n.mu.RLock()
-		role := n.currentRole
-		n.mu.RUnlock()
-		if role != RoleIdle {
-			return
-		}
-		nodes := n.registry.GetAllNodes()
-		if len(nodes) >= n.minNodes {
-			log.Printf("[Node %d] network reached %d nodes (minimum %d), assigning roles", n.nodeID, len(nodes), n.minNodes)
-			n.assignRole()
-			return
-		}
-		if len(nodes) != lastLogged {
-			lastLogged = len(nodes)
-			log.Printf("[Node %d] waiting for nodes: %d of %d (roles activate when the network is big enough)", n.nodeID, len(nodes), n.minNodes)
-		}
-	}
-}
-
-func (n *UniversalNode) assignRole() {
-	nodes := n.registry.GetAllNodes()
-	if len(nodes) == 0 {
-		log.Printf("[Node %d] no other nodes found, becoming entry", n.nodeID)
-		n.ActivateRole(RoleEntry)
-		return
-	}
-	// Сортируем по ID
-	sorted := make([]uint32, 0, len(nodes))
-	for _, node := range nodes {
-		sorted = append(sorted, node.ID)
-	}
-	sort.Slice(sorted, func(i, j int) bool { return sorted[i] < sorted[j] })
-	// Находим свою позицию
-	var myPos int
-	for i, id := range sorted {
-		if id == n.nodeID {
-			myPos = i
-			break
-		}
-	}
-	// Распределяем роли: Entry, Mid, Exit, Entry, Mid, Exit...
-	roleIdx := myPos % 3
-	var role NodeRole
-	switch roleIdx {
-	case 0:
-		role = RoleEntry
-	case 1:
-		role = RoleMid
-	case 2:
-		role = RoleExit
-	}
-	log.Printf("[Node %d] assigned role %s (position %d of %d)", n.nodeID, role, myPos, len(sorted))
-	if n.currentRole == role {
-		// Роль не меняется — только обновляем реестр (без рестарта)
-		n.registry.AddOrUpdate(n.selfInfoLocked(role))
-		return
-	}
-	n.ActivateRole(role)
-}
-
-// roleGuardLoop — страховка от «дыр» в ролях: если в сети >= 3 активных
-// узлов, но какая-то роль (entry/mid/exit) не занята (узел с ролью упал),
-// все узлы детерминированно перераспределяют роли по ID.
-func (n *UniversalNode) roleGuardLoop() {
-	ticker := time.NewTicker(30 * time.Second)
-	defer ticker.Stop()
-	for range ticker.C {
-		nodes := n.registry.GetAllNodes()
-		if len(nodes) < 3 {
-			continue
-		}
-		entries := n.registry.GetNodes(string(RoleEntry), "")
-		mids := n.registry.GetNodes(string(RoleMid), "")
-		exits := n.registry.GetNodes(string(RoleExit), "")
-		if len(entries) > 0 && len(mids) > 0 && len(exits) > 0 {
-			continue
-		}
-		log.Printf("[Node %d] role gap detected (entry=%d mid=%d exit=%d), rebalancing roles", n.nodeID, len(entries), len(mids), len(exits))
-		n.assignRole()
-	}
 }
 
 // ---------- Реестр: собственная запись ----------

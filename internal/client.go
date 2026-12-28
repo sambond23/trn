@@ -323,16 +323,20 @@ func (c *TRNClient) ensureExit() error {
 }
 
 // BuildRoute строит маршрут entry -> mid -> exit из разных узлов.
-// Entry выбирается через ensureEntry (с автоматическим предпочтением локального
-// RU-узла), mid — случайный из доступных, exit — из selectedExit.
+// Entry выбирается через ensureEntry (страна из entryCountry), mid — случайный
+// из доступных, exit — из selectedExit.
+//
+// Проверка маршрута: если в сети более 3 подузлов (уникальных IP), то
+// entry/mid/exit должны быть на РАЗНЫХ серверах (разные IP). Если всего
+// 3 подузла на одном сервере — разрешено (тестовый режим).
 func (c *TRNClient) BuildRoute() ([]uint32, error) {
 	entries := c.registry.GetNodes("entry", "")
 	mids := c.registry.GetNodes("mid", "")
 	if len(entries) == 0 || len(mids) == 0 {
 		return nil, fmt.Errorf("not enough nodes: entries=%d mids=%d (need at least 1 entry and 1 mid; "+
-			"проверьте, что все узлы запущены и им прошло ~20 секунд — роли распределяются автоматически)", len(entries), len(mids))
+			"проверьте, что все узлы запущены и им прошло ~20 секунд)", len(entries), len(mids))
 	}
-	// Гарантируем, что entry выбран (автоматически предпочитает локальный RU).
+	// Гарантируем, что entry выбран.
 	if err := c.ensureEntry(); err != nil {
 		return nil, fmt.Errorf("entry selection: %w", err)
 	}
@@ -340,7 +344,7 @@ func (c *TRNClient) BuildRoute() ([]uint32, error) {
 	if !ok {
 		return nil, errors.New("exit not found")
 	}
-	// Entry из selectedEntry (не из общего списка — он уже выбран с учётом страны).
+	// Entry из selectedEntry.
 	entry, ok := c.registry.GetNode(c.selectedEntry)
 	if !ok || entry.ID == exit.ID {
 		// Fallback: если selectedEntry == exit или не найден — берём другой entry.
@@ -365,9 +369,41 @@ func (c *TRNClient) BuildRoute() ([]uint32, error) {
 		return nil, errors.New("no mid node distinct from entry and exit")
 	}
 	mid := midNodes[rand.Intn(len(midNodes))]
+
+	// Проверка: если в сети >3 подузлов (уникальных IP), маршрут должен быть
+	// на разных серверах. Если все 3 подузла на одном IP — это тестовый режим,
+	// разрешено (но только если всего 3 подузла в сети).
+	allNodes := c.registry.GetAllNodes()
+	uniqueIPs := make(map[string]bool)
+	for _, n := range allNodes {
+		ip := extractIP(n.Address)
+		if ip != "" {
+			uniqueIPs[ip] = true
+		}
+	}
+	if len(uniqueIPs) > 3 {
+		// В сети >3 уникальных IP — требуем разные сервера для entry/mid/exit.
+		entryIP := extractIP(entry.Address)
+		midIP := extractIP(mid.Address)
+		exitIP := extractIP(exit.Address)
+		if entryIP == midIP || midIP == exitIP || entryIP == exitIP {
+			return nil, fmt.Errorf("route nodes must be on different servers when network has >3 nodes "+
+				"(entry=%s mid=%s exit=%s — all on %s)", entry.Address, mid.Address, exit.Address, entryIP)
+		}
+	}
+
 	route := []uint32{entry.ID, mid.ID, exit.ID}
-	log.Printf("Built route: entry=%d mid=%d exit=%d", route[0], route[1], route[2])
+	log.Printf("Built route: entry=%d (%s) mid=%d (%s) exit=%d (%s)", route[0], entry.Address, route[1], mid.Address, route[2], exit.Address)
 	return route, nil
+}
+
+// extractIP извлекает IP из адреса "host:port" или "ip:port".
+func extractIP(addr string) string {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return addr // если нет порта — возвращаем как есть
+	}
+	return host
 }
 
 // handshake отправляет HandshakeInit на entry-узел и ждёт HandshakeAck.
