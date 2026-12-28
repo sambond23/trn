@@ -271,6 +271,86 @@ func Disconnect() {
 	state.conn = false
 }
 
+// SwitchExitCountry меняет страну exit-узла «на горячую»: пересоздаёт
+// TRN-сессию с новой страной и перезапускает VPN-насосы (TUN не закрывается,
+// Android VPN-интерфейс остаётся поднятым — трафик не прерывается надолго).
+// exitCountry — новая страна (пусто = любая). Возвращает "" при успехе или
+// текст ошибки. Блокирует вызывающий поток — вызывать из фонового потока.
+func SwitchExitCountry(exitCountry string) string {
+	state.mu.Lock()
+	hadVpn := state.vpnOn
+	vpnFile := state.vpnFile
+	vpnStop := state.vpnStop
+	cli := state.cli
+	wasConnected := state.conn && cli != nil
+	state.mu.Unlock()
+
+	if !wasConnected {
+		return "not connected"
+	}
+
+	// 1. Останавливаем старые VPN-насосы (TUN остаётся открыт — fd не трогаем,
+	// только горутины перекачки; Android VPN-интерфейс не падает).
+	if hadVpn {
+		close(vpnStop)
+	}
+
+	// 2. Сбрасываем сессию (Disconnect без StopVpn: TUN не закрываем).
+	state.mu.Lock()
+	state.connGen++
+	state.connecting = false
+	state.cli = nil
+	state.conn = false
+	state.vpnOn = false
+	state.mu.Unlock()
+
+	// 3. Новое подключение с новой страной exit.
+	seedDomain := ""
+	if e := os.Getenv("TRN_SEED_DOMAIN"); e != "" {
+		seedDomain = e
+	}
+	errText := Connect(seedDomain, exitCountry)
+	if errText != "" {
+		return "reconnect: " + errText
+	}
+
+	// 4. Перезапуск VPN-насосов на новом клиенте.
+	if hadVpn && vpnFile != nil {
+		state.mu.Lock()
+		newCli := state.cli
+		state.mu.Unlock()
+		if newCli == nil {
+			return "reconnect: client lost"
+		}
+		//vpnFile — тот же TUN fd: Go-ядро снова пишет в него.
+		errText = startVpnPumps(newCli, vpnFile, tunnel.DefaultMTU)
+		if errText != "" {
+			return "vpn restart: " + errText
+		}
+	}
+	log.Printf("[Mobile] exit switched to country %q", exitCountry)
+	return ""
+}
+
+// startVpnPumps — общая часть StartVpn: горутны перекачки TUN <-> TRN.
+// Вызывается из StartVpn и SwitchExitCountry (TUN fd уже detachment'нут).
+func startVpnPumps(cli *internal.TRNClient, f *os.File, mtu int) string {
+	if cli == nil || f == nil {
+		return "not connected"
+	}
+	stop := make(chan struct{})
+	state.mu.Lock()
+	state.vpnFile = f
+	state.vpnStop = stop
+	state.vpnOn = true
+	state.mu.Unlock()
+
+	go vpnPumpOut(cli, f, stop, mtu)
+	go vpnPumpIn(cli, f, stop)
+	go vpnKeepAlive(cli, stop)
+	return ""
+}
+
 // ---------- VPN: TUN <-> TRN (IP-in-TRN) ----------
 
 // StartVpn запускает перекачку IP-пакетов между TUN-интерфейсом Android и

@@ -154,11 +154,38 @@ public class SettingsActivity extends AppCompatActivity {
                 .setTitle(R.string.exit_country_title)
                 .setItems(displayNames, new DialogInterface.OnClickListener() {
                     @Override
-                    public void onClick(DialogInterface dialog, int which) {
-                        VpnPrefs.setExitCountry(SettingsActivity.this, codes[which]);
+                    public void onClick(final DialogInterface dialog, final int which) {
+                        final String newCountry = codes[which];
+                        VpnPrefs.setExitCountry(SettingsActivity.this, newCountry);
                         updateExitCountry();
-                        Toast.makeText(SettingsActivity.this,
-                                getString(R.string.reconnect_hint), Toast.LENGTH_LONG).show();
+                        // Автопереподключение: если VPN активен — меняем exit
+                        // «на горячую» без разрыва VPN-интерфейса.
+                        if (TrnVpnService.isRunning() && Mobile.status().equals("connected")) {
+                            new Thread(new Runnable() {
+                                @Override
+                                public void run() {
+                                    final String err = Mobile.switchExitCountry(newCountry);
+                                    new Handler(Looper.getMainLooper()).post(new Runnable() {
+                                        @Override
+                                        public void run() {
+                                            if (err == null || err.isEmpty()) {
+                                                Toast.makeText(SettingsActivity.this,
+                                                        "Exit страна изменена (переподключение выполнено)",
+                                                        Toast.LENGTH_LONG).show();
+                                            } else {
+                                                Toast.makeText(SettingsActivity.this,
+                                                        "Ошибка переключения: " + err +
+                                                        " (применится при следующем подключении)",
+                                                        Toast.LENGTH_LONG).show();
+                                            }
+                                        }
+                                    });
+                                }
+                            }, "trn-switch-exit").start();
+                        } else {
+                            Toast.makeText(SettingsActivity.this,
+                                    getString(R.string.reconnect_hint), Toast.LENGTH_LONG).show();
+                        }
                     }
                 })
                 .setNegativeButton(R.string.cancel, null)
