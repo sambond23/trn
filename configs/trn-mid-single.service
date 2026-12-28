@@ -1,0 +1,15 @@
+[Unit]
+Description=TRN mid node (RU single, 45.141.103.210:4434)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/root
+ExecStart=/root/trn --single --config=/root/trn-mid-single.yaml
+Restart=always
+RestartSec=5
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target
