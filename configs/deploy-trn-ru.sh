@@ -6,6 +6,12 @@ set -e
 
 echo "=== TRN RU deploy: entry + mid + exit ==="
 
+# 0. Замена бинаря: если есть trn.new (свежая загрузка) — используем его
+if [ -f /root/trn.new ]; then
+    echo "[INFO] Found /root/trn.new, replacing /root/trn"
+    mv /root/trn.new /root/trn
+fi
+
 # 1. Проверка бинаря
 if [ ! -f /root/trn ]; then
     echo "ERROR: /root/trn not found. Upload the binary first."
@@ -13,6 +19,7 @@ if [ ! -f /root/trn ]; then
 fi
 chmod +x /root/trn
 echo "[OK] /root/trn ready ($(stat -c%s /root/trn) bytes)"
+file /root/trn | head -1
 
 # 2. Остановка старых процессов TRN (если есть)
 pkill -f '/root/trn --config' 2>/dev/null || true

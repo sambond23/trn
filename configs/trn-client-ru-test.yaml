@@ -1,0 +1,5 @@
+# Клиентский конфиг для проверки выбора RU entry
+seed_domain: "2.26.197.80:50051"
+entry_country: "RU"    # выбираем entry-узел из России
+exit_country: ""       # exit любая страна
+bridge_port: 8765      # WebSocket-мост для тестов
