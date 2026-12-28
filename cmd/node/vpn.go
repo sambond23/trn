@@ -32,8 +32,8 @@ func runVPN(cfg *internal.Config, duration time.Duration) {
 	if err := cli.Connect(); err != nil {
 		fatalErr("[VPN] connect: %v\n\nПодсказка: проверьте, что внешний seed TRN_SEED_DOMAIN доступен.\nЕсли вы в корпоративной сети/VPN — попробуйте отключить другие VPN (VanyaVPN, Outline).", err)
 	}
-	if _, err := cli.SelectExit(""); err != nil {
-		fatalErr("[VPN] exit select: %v\n\nВ реестре нет exit-узлов. Проверьте, что на сервере запущены все 3 роли (entry/mid/exit).", err)
+	if _, err := cli.SelectExit(cfg.ExitCountry); err != nil {
+		fatalErr("[VPN] exit select: %v\n\nВ реестре нет exit-узлов (или exit-узлов в стране %q). Проверьте конфиг: exit_country.", err, cfg.ExitCountry)
 	}
 	// Проба туннеля ДО подъёма адаптера: один ICMP-пакет проходит
 	// client → TRN (entry→mid→exit) → TUN → NAT → 1.1.1.1 → обратно.
