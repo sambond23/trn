@@ -51,8 +51,8 @@ const (
 	// keepAliveInterval — период служебного ICMP-пакета через туннель:
 	// держит NAT-маппинг клиента живым (CGNAT сбрасывает UDP-маппинг за
 	// 30–120 с!), продлевает TTL сессии на всех узлах и маршрут возврата
-	// на exit (tunnelClientTTL). 20 с — с запасом меньше любого таймаута.
-	keepAliveInterval = 20 * time.Second
+	// на exit (tunnelClientTTL). 10 с — агрессивнее, стабильнее на CGNAT.
+	keepAliveInterval = 10 * time.Second
 )
 
 // Options — настройки VPN-режима.
