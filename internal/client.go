@@ -105,6 +105,11 @@ func NewTRNClient(cfg *Config) *TRNClient {
 	return c
 }
 
+// Registry возвращает реестр сети (для мобильных клиентов: список стран exit-узлов).
+func (c *TRNClient) Registry() *Registry {
+	return c.registry
+}
+
 // SetResponseCallback устанавливает обработчик ответов сети (используется
 // WebSocket-мостом). Без него ответы печатаются в лог.
 func (c *TRNClient) SetResponseCallback(fn func([]byte)) {

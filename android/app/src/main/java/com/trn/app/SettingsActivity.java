@@ -108,24 +108,54 @@ public class SettingsActivity extends AppCompatActivity {
 
     /** Диалог выбора страны exit-узла. */
     private void showExitCountryPicker() {
-        final String[] countries = {"", "RU", "NL", "DE", "US", "FI", "SE", "CH"};
-        final String[] countryNames = {
-                getString(R.string.exit_country_any),
-                "Россия (RU)",
-                "Нидерланды (NL)",
-                "Германия (DE)",
-                "США (US)",
-                "Финляндия (FI)",
-                "Швеция (SE)",
-                "Швейцария (CH)"
+        // Получаем список стран из реестра сети (если подключены).
+        String[] registryCountries = Mobile.getExitCountries();
+        
+        // Базовый список стран с флагами (emoji).
+        final String[] countryFlags = {
+                "🌍 " + getString(R.string.exit_country_any),
+                "🇷🇺 Россия (RU)",
+                "🇳🇱 Нидерланды (NL)",
+                "🇩🇪 Германия (DE)",
+                "🇺🇸 США (US)",
+                "🇫🇮 Финляндия (FI)",
+                "🇸🇪 Швеция (SE)",
+                "🇨🇭 Швейцария (CH)",
+                "🇳🇱 Нидерланды (NL)",
+                "🇫🇷 Франция (FR)",
+                "🇬🇧 Великобритания (GB)"
         };
+        final String[] countryCodes = {"", "RU", "NL", "DE", "US", "FI", "SE", "CH", "NL", "FR", "GB"};
+
+        // Если в реестре есть страны — показываем только их (+ "любая").
+        final String[] displayNames;
+        final String[] codes;
+        if (registryCountries != null && registryCountries.length > 0) {
+            // Строим список из реестра.
+            java.util.List<String> names = new java.util.ArrayList<>();
+            java.util.List<String> cds = new java.util.ArrayList<>();
+            names.add("🌍 " + getString(R.string.exit_country_any));
+            cds.add("");
+            for (String code : registryCountries) {
+                String flag = getFlagForCountry(code);
+                String name = getCountryName(code);
+                names.add(flag + " " + name + " (" + code + ")");
+                cds.add(code);
+            }
+            displayNames = names.toArray(new String[0]);
+            codes = cds.toArray(new String[0]);
+        } else {
+            // Фолбэк: базовый список.
+            displayNames = countryFlags;
+            codes = countryCodes;
+        }
 
         new AlertDialog.Builder(this)
                 .setTitle(R.string.exit_country_title)
-                .setItems(countryNames, new DialogInterface.OnClickListener() {
+                .setItems(displayNames, new DialogInterface.OnClickListener() {
                     @Override
                     public void onClick(DialogInterface dialog, int which) {
-                        VpnPrefs.setExitCountry(SettingsActivity.this, countries[which]);
+                        VpnPrefs.setExitCountry(SettingsActivity.this, codes[which]);
                         updateExitCountry();
                         Toast.makeText(SettingsActivity.this,
                                 getString(R.string.reconnect_hint), Toast.LENGTH_LONG).show();
@@ -133,6 +163,38 @@ public class SettingsActivity extends AppCompatActivity {
                 })
                 .setNegativeButton(R.string.cancel, null)
                 .show();
+    }
+
+    /** Флаг для страны (emoji). */
+    private String getFlagForCountry(String code) {
+        switch (code) {
+            case "RU": return "🇷🇺";
+            case "NL": return "🇳🇱";
+            case "DE": return "🇩🇪";
+            case "US": return "🇺🇸";
+            case "FI": return "🇫🇮";
+            case "SE": return "🇸🇪";
+            case "CH": return "🇨🇭";
+            case "FR": return "🇫🇷";
+            case "GB": return "🇬🇧";
+            default: return "🏳️";
+        }
+    }
+
+    /** Название страны для кода. */
+    private String getCountryName(String code) {
+        switch (code) {
+            case "RU": return "Россия";
+            case "NL": return "Нидерланды";
+            case "DE": return "Германия";
+            case "US": return "США";
+            case "FI": return "Финляндия";
+            case "SE": return "Швеция";
+            case "CH": return "Швейцария";
+            case "FR": return "Франция";
+            case "GB": return "Великобритания";
+            default: return code;
+        }
     }
 
     private void setSwitchSilently(boolean checked) {
