@@ -23,6 +23,8 @@ import (
 	"log"
 	"net"
 	"os"
+	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -183,16 +185,17 @@ func Connect(seedDomain string, exitCountry string) string {
 
 // GetExitCountries возвращает список стран, где есть активные exit-узлы.
 // Список строится из реестра сети (после подключения к seed).
-// Возвращает срез стран (например: ["RU", "NL", "DE"]) или пустой срез,
-// если клиент не подключён или в сети нет exit-узлов.
-func GetExitCountries() []string {
+// Возвращает страны, разделённые запятой (например: "RU,NL,DE"),
+// или пустую строку, если клиент не подключён или в сети нет exit-узлов.
+// (gomobile не поддерживает []string, поэтому возвращаем строку.)
+func GetExitCountries() string {
 	state.mu.Lock()
 	cli := state.cli
 	connected := state.conn
 	state.mu.Unlock()
 
 	if !connected || cli == nil {
-		return []string{}
+		return ""
 	}
 
 	// Получаем все узлы из реестра и фильтруем exit-узлы по стране.
@@ -208,7 +211,9 @@ func GetExitCountries() []string {
 	for c := range countrySet {
 		countries = append(countries, c)
 	}
-	return countries
+	// Сортируем для стабильности.
+	sort.Strings(countries)
+	return strings.Join(countries, ",")
 }
 
 // SendTest отправляет сообщение через сеть TRN и ждёт ответ до timeoutSec

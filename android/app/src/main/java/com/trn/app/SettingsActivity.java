@@ -109,7 +109,9 @@ public class SettingsActivity extends AppCompatActivity {
     /** Диалог выбора страны exit-узла. */
     private void showExitCountryPicker() {
         // Получаем список стран из реестра сети (если подключены).
-        String[] registryCountries = Mobile.getExitCountries();
+        // Mobile.getExitCountries() возвращает строку "RU,NL,DE" (gomobile не поддерживает []string).
+        String registryCountriesStr = Mobile.getExitCountries();
+        String[] registryCountries = registryCountriesStr.isEmpty() ? new String[0] : registryCountriesStr.split(",");
         
         // Базовый список стран с флагами (emoji).
         final String[] countryFlags = {
