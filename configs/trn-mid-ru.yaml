@@ -1,0 +1,10 @@
+# --- Узел 2: MID (порт 4434) ---
+seed_domain: "2.26.197.80:50051"
+grpc_listen: ":50052"
+listen: ":4434"
+public_addr: "45.141.103.210"
+country: "RU"
+city: "Russia"
+initial_role: "mid"
+exit_addr: ""
+bridge_port: 0

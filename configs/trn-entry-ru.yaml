@@ -1,0 +1,16 @@
+# TRN узлы на RU-сервере 45.141.103.210 (3 роли: entry, mid, exit).
+# Каждый узел = отдельный процесс со своим конфигом и портами.
+# country: "RU" — чтобы клиенты автоматически выбирали эти узлы как «местные».
+# seed_domain указывает на seed-сервер (2.26.197.80:50051) — реестр сети.
+
+# --- Узел 1: ENTRY (порт 4433) ---
+# configs/trn-entry-ru.yaml
+seed_domain: "2.26.197.80:50051"
+grpc_listen: ":50051"
+listen: ":4433"
+public_addr: "45.141.103.210"
+country: "RU"
+city: "Russia"
+initial_role: "entry"
+exit_addr: ""
+bridge_port: 0

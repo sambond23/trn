@@ -40,6 +40,7 @@ type Config struct {
 	// Клиентские поля
 	BootNodes   []string `yaml:"boot_nodes"`   // якоря для получения реестра (IP/домен, порт или host:port)
 	ExitCountry string   `yaml:"exit_country"` // желаемая страна выхода
+	EntryCountry string  `yaml:"entry_country"` // желаемая страна entry-узла (пусто = любая)
 
 	keyRotation time.Duration
 }

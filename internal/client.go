@@ -38,7 +38,9 @@ type TRNClient struct {
 	seedDomain       string // внешние seed-узлы (дополнительные якоря)
 	seedPort         int
 	exitCountry      string // желаемая страна exit-узла (для повторного выбора)
+	entryCountry     string // желаемая страна entry-узла (для повторного выбора)
 	selectedExit     uint32
+	selectedEntry    uint32
 	session          *Session
 	sessMu           sync.RWMutex // guard'ит указатель сессии; Session неизменяема после создания
 	setupMu          sync.Mutex   // сериализует установку сессии (без двойных handshake)
@@ -91,6 +93,7 @@ func NewTRNClient(cfg *Config) *TRNClient {
 		seedDomain:    cfg.SeedDomain,
 		seedPort:      cfg.SeedPort,
 		exitCountry:   cfg.ExitCountry,
+		entryCountry:  cfg.EntryCountry,
 		pktCh:         make(chan *Packet, 64),
 		tunnelCh:      make(chan []byte, 256),
 	}
@@ -271,6 +274,33 @@ func (c *TRNClient) SelectExit(country string) (uint32, error) {
 	return node.ID, nil
 }
 
+// SelectEntry выбирает entry-узел. Если entryCountry задан — ищет узлы этой
+// страны; если пусто — любой доступный entry. Страна задаётся пользователем
+// явно (entry_country в конфиге или настройках клиента), чтобы трафик до
+// entry-узла был локальным (не тарифицировался как зарубежный).
+func (c *TRNClient) SelectEntry(country string) (uint32, error) {
+	entries := c.registry.GetNodes("entry", country)
+	if len(entries) == 0 {
+		return 0, fmt.Errorf("no entry nodes%s", formatCountry(country))
+	}
+	node := entries[rand.Intn(len(entries))]
+	c.selectedEntry = node.ID
+	log.Printf("Selected entry %d in %s", node.ID, node.Country)
+	return node.ID, nil
+}
+
+// ensureEntry гарантирует, что selectedEntry указывает на живого entry-узла.
+func (c *TRNClient) ensureEntry() error {
+	if c.selectedEntry != 0 {
+		if n, ok := c.registry.GetNode(c.selectedEntry); ok && time.Since(n.LastSeen) <= 30*time.Second {
+			return nil
+		}
+		log.Printf("[Client] selected entry %d is stale, re-selecting", c.selectedEntry)
+	}
+	_, err := c.SelectEntry(c.entryCountry)
+	return err
+}
+
 func formatCountry(country string) string {
 	if country == "" {
 		return ""
@@ -293,6 +323,8 @@ func (c *TRNClient) ensureExit() error {
 }
 
 // BuildRoute строит маршрут entry -> mid -> exit из разных узлов.
+// Entry выбирается через ensureEntry (с автоматическим предпочтением локального
+// RU-узла), mid — случайный из доступных, exit — из selectedExit.
 func (c *TRNClient) BuildRoute() ([]uint32, error) {
 	entries := c.registry.GetNodes("entry", "")
 	mids := c.registry.GetNodes("mid", "")
@@ -300,32 +332,39 @@ func (c *TRNClient) BuildRoute() ([]uint32, error) {
 		return nil, fmt.Errorf("not enough nodes: entries=%d mids=%d (need at least 1 entry and 1 mid; "+
 			"проверьте, что все узлы запущены и им прошло ~20 секунд — роли распределяются автоматически)", len(entries), len(mids))
 	}
+	// Гарантируем, что entry выбран (автоматически предпочитает локальный RU).
+	if err := c.ensureEntry(); err != nil {
+		return nil, fmt.Errorf("entry selection: %w", err)
+	}
 	exit, ok := c.registry.GetNode(c.selectedExit)
 	if !ok {
 		return nil, errors.New("exit not found")
 	}
-	var entryNodes, midNodes []*NodeInfo
-	for _, e := range entries {
-		if e.ID != exit.ID {
-			entryNodes = append(entryNodes, e)
+	// Entry из selectedEntry (не из общего списка — он уже выбран с учётом страны).
+	entry, ok := c.registry.GetNode(c.selectedEntry)
+	if !ok || entry.ID == exit.ID {
+		// Fallback: если selectedEntry == exit или не найден — берём другой entry.
+		for _, e := range entries {
+			if e.ID != exit.ID {
+				entry = e
+				c.selectedEntry = e.ID
+				break
+			}
+		}
+		if entry == nil || entry.ID == exit.ID {
+			return nil, errors.New("not enough distinct nodes for a route")
 		}
 	}
+	var midNodes []*NodeInfo
 	for _, m := range mids {
-		if m.ID != exit.ID {
+		if m.ID != exit.ID && m.ID != entry.ID {
 			midNodes = append(midNodes, m)
 		}
 	}
-	if len(entryNodes) == 0 || len(midNodes) == 0 {
-		return nil, errors.New("not enough distinct nodes for a route")
+	if len(midNodes) == 0 {
+		return nil, errors.New("no mid node distinct from entry and exit")
 	}
-	entry := entryNodes[rand.Intn(len(entryNodes))]
 	mid := midNodes[rand.Intn(len(midNodes))]
-	for mid.ID == entry.ID && len(midNodes) > 1 {
-		mid = midNodes[rand.Intn(len(midNodes))]
-	}
-	if mid.ID == entry.ID {
-		return nil, errors.New("entry and mid coincide, not enough distinct nodes")
-	}
 	route := []uint32{entry.ID, mid.ID, exit.ID}
 	log.Printf("Built route: entry=%d mid=%d exit=%d", route[0], route[1], route[2])
 	return route, nil
