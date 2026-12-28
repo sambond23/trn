@@ -108,49 +108,31 @@ public class SettingsActivity extends AppCompatActivity {
 
     /** Диалог выбора страны exit-узла. */
     private void showExitCountryPicker() {
-        // Получаем список стран из реестра сети (если подключены).
+        // Список стран ТОЛЬКО из реестра сети (после подключения).
         // Mobile.getExitCountries() возвращает строку "RU,NL,DE" (gomobile не поддерживает []string).
+        // Хардкод-список убран: до подключения список пуст — подсказываем подключиться.
         String registryCountriesStr = Mobile.getExitCountries();
-        String[] registryCountries = registryCountriesStr.isEmpty() ? new String[0] : registryCountriesStr.split(",");
-        
-        // Базовый список стран с флагами (emoji).
-        final String[] countryFlags = {
-                "🌍 " + getString(R.string.exit_country_any),
-                "🇷🇺 Россия (RU)",
-                "🇳🇱 Нидерланды (NL)",
-                "🇩🇪 Германия (DE)",
-                "🇺🇸 США (US)",
-                "🇫🇮 Финляндия (FI)",
-                "🇸🇪 Швеция (SE)",
-                "🇨🇭 Швейцария (CH)",
-                "🇳🇱 Нидерланды (NL)",
-                "🇫🇷 Франция (FR)",
-                "🇬🇧 Великобритания (GB)"
-        };
-        final String[] countryCodes = {"", "RU", "NL", "DE", "US", "FI", "SE", "CH", "NL", "FR", "GB"};
-
-        // Если в реестре есть страны — показываем только их (+ "любая").
-        final String[] displayNames;
         final String[] codes;
-        if (registryCountries != null && registryCountries.length > 0) {
-            // Строим список из реестра.
-            java.util.List<String> names = new java.util.ArrayList<>();
-            java.util.List<String> cds = new java.util.ArrayList<>();
-            names.add("🌍 " + getString(R.string.exit_country_any));
-            cds.add("");
-            for (String code : registryCountries) {
-                String flag = getFlagForCountry(code);
-                String name = getCountryName(code);
-                names.add(flag + " " + name + " (" + code + ")");
-                cds.add(code);
-            }
-            displayNames = names.toArray(new String[0]);
-            codes = cds.toArray(new String[0]);
-        } else {
-            // Фолбэк: базовый список.
-            displayNames = countryFlags;
-            codes = countryCodes;
+        final String[] displayNames;
+        if (registryCountriesStr == null || registryCountriesStr.isEmpty()) {
+            // Не подключены (или в сети нет exit-узлов): выбор недоступен.
+            Toast.makeText(this,
+                    getString(R.string.exit_country_need_connect), Toast.LENGTH_LONG).show();
+            return;
         }
+        String[] registryCountries = registryCountriesStr.split(",");
+        java.util.List<String> names = new java.util.ArrayList<>();
+        java.util.List<String> cds = new java.util.ArrayList<>();
+        names.add("🌍 " + getString(R.string.exit_country_any));
+        cds.add("");
+        for (String code : registryCountries) {
+            String flag = getFlagForCountry(code);
+            String name = getCountryName(code);
+            names.add(flag + " " + name + " (" + code + ")");
+            cds.add(code);
+        }
+        displayNames = names.toArray(new String[0]);
+        codes = cds.toArray(new String[0]);
 
         new AlertDialog.Builder(this)
                 .setTitle(R.string.exit_country_title)
@@ -172,12 +154,14 @@ public class SettingsActivity extends AppCompatActivity {
                                         public void run() {
                                             if (err == null || err.isEmpty()) {
                                                 Toast.makeText(SettingsActivity.this,
-                                                        "Exit страна изменена (переподключение выполнено)",
+                                                        getString(R.string.exit_switch_ok),
                                                         Toast.LENGTH_LONG).show();
                                             } else {
+                                                // Ошибка переключения: восстанавливаем
+                                                // состояние VPN в UI (иначе значок висит).
+                                                TrnVpnService.onSwitchFailed();
                                                 Toast.makeText(SettingsActivity.this,
-                                                        "Ошибка переключения: " + err +
-                                                        " (применится при следующем подключении)",
+                                                        getString(R.string.exit_switch_failed, err),
                                                         Toast.LENGTH_LONG).show();
                                             }
                                         }

@@ -67,6 +67,8 @@ public class TrnVpnService extends VpnService {
     private static final String DNS = "1.1.1.1";
 
     private static volatile boolean running = false;
+    /** Последний созданный экземпляр сервиса (для static-вызова из UI). */
+    private static volatile TrnVpnService lastInstance;
 
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     /** Поколение запуска: отменяет устаревшие фоновые подключения. */
@@ -76,6 +78,45 @@ public class TrnVpnService extends VpnService {
     /** true, пока VPN-интерфейс поднят и трафик идёт через TRN. */
     public static boolean isRunning() {
         return running;
+    }
+
+    /**
+     * Вызывается UI, когда горячее переключение exit-страны не удалось:
+     * сессия TRN мертва, но TUN-интерфейс всё ещё поднят (значок VPN висит).
+     * Гасим VPN-интерфейс и foreground-сервис, чтобы состояние UI соответствовало
+     * реальности.
+     */
+    public static void onSwitchFailed() {
+        try {
+            Mobile.stopVpn();
+        } catch (Throwable t) {
+            Log.w(TAG, "onSwitchFailed stopVpn: " + t);
+        }
+        try {
+            Mobile.disconnect();
+        } catch (Throwable t) {
+            Log.w(TAG, "onSwitchFailed disconnect: " + t);
+        }
+        running = false;
+        // Гасим foreground-сервис и снимаем значок VPN: шлём себе ACTION_STOP —
+        // onStartCommand выполнит shutdown() (stopForeground + stopSelf).
+        try {
+            android.content.Context ctx = TrnVpnService.lastInstance;
+            if (ctx != null) {
+                Intent stop = new Intent(ctx, TrnVpnService.class);
+                stop.setAction(ACTION_STOP);
+                ctx.startService(stop);
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "onSwitchFailed stop: " + t);
+        }
+        Log.i(TAG, "VPN погашен после ошибки переключения exit");
+    }
+
+    @Override
+    public void onCreate() {
+        super.onCreate();
+        lastInstance = this;
     }
 
     @Override
