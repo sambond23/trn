@@ -1039,6 +1039,7 @@ type UniversalNode struct {
 	maxLoad         float64
 	transport       string
 	initialRole     string
+	subnodeIndex    int // позиция подузла в процессе (0..2 при 3 подузлах); 0 = первый/одиночный
 	country         string
 	city            string
 	pins            *PinStore
@@ -1158,6 +1159,7 @@ func NewUniversalNode(cfg *Config) *UniversalNode {
 		city:          cfg.City,
 		pins:          pins,
 		keyRotation:   cfg.keyRotation,
+		subnodeIndex:  cfg.SubnodeIndex,
 	}
 	node.discovery = NewDiscovery(node.nodeID, node.dataAddr, node.grpcAddr, node.registry, identity, pins)
 	node.bridge = NewBridge(*cfg.BridgePort, cfg.BridgeToken, cfg.ExitCountry, cfg, func() map[string]any {
@@ -1204,13 +1206,8 @@ func (n *UniversalNode) Start() error {
 
 	// Роль задаётся только явно через initial_role в конфиге.
 	// Автоназначение ролей убрано — 1 сервер = 3 подузла (entry/mid/exit)
-	// в одном процессе, роли жёстко по позиции.
-	if n.initialRole != "" {
-		log.Printf("[Node %d] activating role: %s", n.nodeID, n.initialRole)
-		n.ActivateRole(NodeRole(n.initialRole))
-	} else {
-		log.Printf("[Node %d] no initial_role set, node idle (set initial_role: entry/mid/exit in config)", n.nodeID)
-	}
+	// в одном процессе, роли жёстко по позиции подузла (см. fixSubnodeRoles).
+	n.fixSubnodeRoles()
 
 	n.balancer = NewBalancer(n.nodeID, n.registry, n.maxLoad, func(role string) error {
 		return n.ActivateRole(NodeRole(role))
@@ -1741,6 +1738,51 @@ func (n *UniversalNode) SyncRegistry(ctx context.Context, req *directory.SyncReq
 		pb[i] = node.ToProto()
 	}
 	return &directory.SyncResponse{Nodes: pb}, nil
+}
+
+// fixSubnodeRoles назначает роли подузлов одного процесса жёстко по позиции.
+//
+// Конвенция «1 машина = 3 подузла»: process стартует без --single и поднимает
+// три подузла (i=0,1,2) в одном процессе. initial_role из конфига — общий для
+// всех трёх (одна копия конфига), поэтому роль каждого подузла жёстко по
+// позиции: подузол 0 = entry, 1 = mid, 2 = exit.
+//
+// Исключение — ровно 3 подузла (тестовый режим): тогда роли из initial_role
+// не переназначаются (явный initial_role на всех = все одинаковые роли).
+// При --single (1 подузол) — роль строго из initial_role.
+func (n *UniversalNode) fixSubnodeRoles() {
+	if n.subnodeIndex == 0 {
+		// Первый подузол (позиция 0) и одиночный запуск — роль из конфига.
+		if n.initialRole != "" {
+			log.Printf("[Node %d] activating role: %s", n.nodeID, n.initialRole)
+			n.ActivateRole(NodeRole(n.initialRole))
+		} else {
+			log.Printf("[Node %d] no initial_role set, node idle (set initial_role: entry/mid/exit in config)", n.nodeID)
+		}
+		return
+	}
+	// Подузлы 1+ в одном процессе (3 подузла на машине): жёстко по позиции.
+	role := n.roleForIndex(n.subnodeIndex)
+	if role == "" {
+		log.Printf("[Node %d] no role for subnode index %d (only 0..2 are entry/mid/exit)", n.nodeID, n.subnodeIndex)
+		return
+	}
+	log.Printf("[Node %d] subnode %d: hardcoded role %s (1 машина = 3 подузла)", n.nodeID, n.subnodeIndex, role)
+	n.ActivateRole(NodeRole(role))
+}
+
+// roleForIndex — роль подузла по его позиции в процессе: 0=entry, 1=mid, 2=exit.
+func (n *UniversalNode) roleForIndex(idx int) string {
+	switch idx {
+	case 0:
+		return "entry"
+	case 1:
+		return "mid"
+	case 2:
+		return "exit"
+	default:
+		return ""
+	}
 }
 
 func (n *UniversalNode) ActivateRole(role NodeRole) error {

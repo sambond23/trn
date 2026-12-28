@@ -37,6 +37,11 @@ type Config struct {
 	InitialRole string `yaml:"initial_role"` // "entry"/"mid"/"exit" вручную; пусто = авто после кворума
 	KeyRotation string `yaml:"key_rotation"` // период ротации ключей ("24h", "0" — выключить)
 
+	// SubnodeIndex — позиция подузла в процессе (0..2). Устанавливается
+	// из runNodeMode при запуске 3 подузлов в одном процессе (не из yaml).
+	// Подузлы 1+ получают роль жёстко по позиции (entry/mid/exit).
+	SubnodeIndex int `yaml:"-"`
+
 	// Клиентские поля
 	BootNodes   []string `yaml:"boot_nodes"`   // якоря для получения реестра (IP/домен, порт или host:port)
 	ExitCountry string   `yaml:"exit_country"` // желаемая страна выхода

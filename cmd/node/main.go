@@ -149,6 +149,7 @@ func runNodeMode(cfg *internal.Config, single bool) {
 	for i := 0; i < count; i++ {
 		nodeCfg := *cfg    // каждому узлу — своя копия конфига
 		nodeCfg.NodeID = 0 // случайный уникальный ID (иная идентичность, сертификат в памяти)
+		nodeCfg.SubnodeIndex = i
 		if i > 0 {
 			// Фиксированные порты из конфига занимает только первый узел;
 			// следующим сдвигаем их, чтобы узлы в одном процессе не
