@@ -44,9 +44,10 @@ type State struct {
 	nodeInstances []*internal.UniversalNode
 
 	// VPN-насосы (TUN <-> TRN).
-	vpnFile *os.File
-	vpnStop chan struct{}
-	vpnOn   bool
+	vpnFile     *os.File
+	vpnStop     chan struct{}
+	vpnOn       bool
+	exitCountry string // текущая страна exit (для fallback при сбое переключения)
 }
 
 var state = &State{}
@@ -181,6 +182,7 @@ func Connect(seedDomain string, exitCountry string) string {
 	}
 	state.cli = cli
 	state.conn = true
+	state.exitCountry = exitCountry // запоминаем текущую страну (для fallback при переключении)
 	return ""
 }
 
@@ -287,9 +289,12 @@ func SwitchExitCountry(exitCountry string) string {
 	hadVpn := state.vpnOn
 	vpnFile := state.vpnFile
 	vpnStop := state.vpnStop
-	cli := state.cli
-	wasConnected := state.conn && cli != nil
+	oldCountry := state.exitCountry
+	wasConnected := state.conn && state.cli != nil
 	state.mu.Unlock()
+
+	log.Printf("[Mobile] SwitchExitCountry(%q): hadVpn=%v wasConnected=%v oldCountry=%q",
+		exitCountry, hadVpn, wasConnected, oldCountry)
 
 	if !wasConnected {
 		return "not connected"
@@ -310,15 +315,31 @@ func SwitchExitCountry(exitCountry string) string {
 	state.vpnOn = false
 	state.mu.Unlock()
 
-	// 3. Новое подключение с новой страной exit.
 	seedDomain := ""
 	if e := os.Getenv("TRN_SEED_DOMAIN"); e != "" {
 		seedDomain = e
 	}
+
+	// 3. Новое подключение с новой страной exit.
+	log.Printf("[Mobile] SwitchExitCountry: reconnecting with exitCountry=%q", exitCountry)
 	errText := Connect(seedDomain, exitCountry)
+
+	// Fallback: если новая страна не сработала (нет exit-узлов, таймаут и т.п.) —
+	// переподключаемся со СТАРОЙ страной, чтобы пользователь не остался без интернета.
+	if errText != "" && oldCountry != "" && oldCountry != exitCountry {
+		log.Printf("[Mobile] SwitchExitCountry: %q failed (%s), falling back to %q",
+			exitCountry, errText, oldCountry)
+		errText = Connect(seedDomain, oldCountry)
+		if errText == "" {
+			exitCountry = oldCountry // фиксируем откат
+		}
+	}
+
 	if errText != "" {
+		log.Printf("[Mobile] SwitchExitCountry: reconnect FAILED: %s", errText)
 		return "reconnect: " + errText
 	}
+	log.Printf("[Mobile] SwitchExitCountry: reconnect OK (country=%q)", exitCountry)
 
 	// 4. Перезапуск VPN-насосов на новом клиенте.
 	if hadVpn && vpnFile != nil {
