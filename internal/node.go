@@ -187,7 +187,7 @@ func (b *moduleCore) handleBackward(pkt *Packet) error {
 			return errors.New("client address unknown")
 		}
 		if VerboseLog.Load() {
-			log.Printf("[%s] delivering packet to client at %s", b.role, addr)
+			log.Printf("[%s] delivering packet to client", b.role)
 		}
 		return b.dialAndWrite(addr, pkt.Marshal())
 	}
@@ -218,7 +218,7 @@ func (b *moduleCore) forwardPacket(nextPos int, pkt *Packet, payload []byte, fla
 		Payload:        payload,
 	}
 	if VerboseLog.Load() {
-		log.Printf("[%s] forwarding %d bytes to node %d at %s", b.role, len(payload), nextID, addr)
+		log.Printf("[%s] forwarding %d bytes to node %d", b.role, len(payload), nextID)
 	}
 	return b.dialAndWrite(addr, newPkt.Marshal())
 }
@@ -1370,7 +1370,7 @@ func (n *UniversalNode) joinOnce() {
 		n.lastSeedResolve = time.Now()
 		for _, addr := range resolveSeedDomains(seeds, n.seedPort) {
 			if n.tryJoinPeer(addr) {
-				log.Printf("[Node %d] joined network via seed %s", n.nodeID, addr)
+				log.Printf("[Node %d] joined network via seed", n.nodeID)
 				return
 			}
 		}
@@ -1391,7 +1391,7 @@ func (n *UniversalNode) tryJoinPeer(addr string) bool {
 		return false
 	}
 	if err := n.pullRegistry(addr); err != nil {
-		log.Printf("[Node %d] join pull from %s failed: %v", n.nodeID, addr, err)
+		log.Printf("[Node %d] join pull failed: %v", n.nodeID, err)
 		return false
 	}
 	if err := n.pushRegister(addr); err != nil {
@@ -1550,7 +1550,7 @@ func (n *UniversalNode) announceOnce() {
 	delete(addrs, n.grpcAddr)
 	for addr := range addrs {
 		if err := n.pushRegister(addr); err != nil {
-			log.Printf("[Node %d] announce to %s failed: %v", n.nodeID, addr, err)
+			log.Printf("[Node %d] announce failed: %v", n.nodeID, err)
 		}
 	}
 }
@@ -1623,7 +1623,7 @@ func (n *UniversalNode) announcerLoop() {
 		}
 		was = is
 		if is {
-			log.Printf("[Node %d] I am the announcer: network entry point is %s", n.nodeID, n.dataAddr)
+			log.Printf("[Node %d] I am the announcer: network entry point", n.nodeID)
 		} else if ok {
 			log.Printf("[Node %d] no longer announcer (now node %d)", n.nodeID, id)
 		}
@@ -1646,7 +1646,7 @@ func (n *UniversalNode) syncLoop() {
 			}
 			n.pulledFrom[node.GrpcAddr] = true
 			if err := n.pullRegistry(node.GrpcAddr); err != nil {
-				log.Printf("[Node %d] sync from new peer %s failed: %v", n.nodeID, node.GrpcAddr, err)
+				log.Printf("[Node %d] sync from new peer failed: %v", n.nodeID, err)
 			}
 		}
 	}

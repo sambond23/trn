@@ -119,7 +119,7 @@ func (d *Discovery) listenMulticast() {
 			Active:   true,
 			LastSeen: time.Now(),
 		})
-		log.Printf("[Discovery] found node %d via multicast (udp=%s, grpc=%s)", nodeID, udpAddr, grpcAddr)
+		log.Printf("[Discovery] found node %d via multicast", nodeID)
 	}
 }
 

@@ -109,7 +109,7 @@ func Start(ctx context.Context, cli *internal.TRNClient, opts Options) error {
 	}
 	log.Printf("[VPN] ПОДКЛЮЧЕНО: весь IPv4-трафик системы идёт через TRN (TUN %s, IP %s, DNS %s)",
 		AdapterName, ClientIP, opts.DNS)
-	log.Printf("[VPN] мимо туннеля (напрямую): адреса узлов TRN %v", v.bypassIPs)
+	log.Printf("[VPN] мимо туннеля (напрямую): адреса узлов TRN (bypass)")
 	<-ctx.Done()
 	log.Printf("[VPN] отключение, восстанавливаю маршруты...")
 	v.Cleanup()

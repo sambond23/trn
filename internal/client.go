@@ -161,7 +161,7 @@ func (c *TRNClient) Connect() error {
 	// если клиент запущен раньше — ждём появления ролей.
 	c.waitRolesReady(20 * time.Second)
 	if a, ok := c.registry.AnnouncerNode(); ok {
-		log.Printf("[Client] network entry point (announcer): node %d at %s", a.ID, a.Address)
+		log.Printf("[Client] network entry point (announcer): node %d", a.ID)
 	}
 	// Фоновое обновление реестра: без него LastSeen узлов протухает (30с),
 	// GetNodes возвращает пустой список, и клиент теряет страны/маршрут.
@@ -243,7 +243,7 @@ func (c *TRNClient) refreshRegistry() error {
 			accepted++
 		}
 		gconn.Close()
-		log.Printf("[Client] loaded %d nodes from %s (%d accepted)", len(resp.Nodes), addr, accepted)
+		log.Printf("[Client] loaded %d nodes (%d accepted)", len(resp.Nodes), accepted)
 		if accepted > 0 {
 			loaded = true
 			break
@@ -417,7 +417,7 @@ func (c *TRNClient) BuildRoute() ([]uint32, error) {
 	}
 
 	route := []uint32{entry.ID, mid.ID, exit.ID}
-	log.Printf("Built route: entry=%d (%s) mid=%d (%s) exit=%d (%s)", route[0], entry.Address, route[1], mid.Address, route[2], exit.Address)
+	log.Printf("Built route: entry=%d mid=%d exit=%d", route[0], route[1], route[2])
 	return route, nil
 }
 
@@ -482,7 +482,7 @@ func (c *TRNClient) handshake(entry *NodeInfo, route []uint32) (*Session, error)
 	if err != nil {
 		return nil, err
 	}
-	log.Printf("[Client] sending handshake to entry %s, sid=%d", entry.Address, sessionID)
+	log.Printf("[Client] sending handshake, sid=%d", sessionID)
 	if _, err := c.udpConn.WriteToUDP(pkt.Marshal(), entryAddr); err != nil {
 		return nil, err
 	}

@@ -84,7 +84,7 @@ func (g *Gossip) addPeerLocked(addr string) {
 		// Оставляем последние (наиболее свежие) пиров
 		g.peers = g.peers[len(g.peers)-maxGossipPeers:]
 	}
-	log.Printf("[Gossip] added peer %s (total: %d)", addr, len(g.peers))
+	log.Printf("[Gossip] added peer (total: %d)", len(g.peers))
 }
 
 func (g *Gossip) gossipOnce() {
@@ -119,7 +119,7 @@ func (g *Gossip) gossipOnce() {
 		other.AddOrUpdate(FromProto(pb))
 	}
 	g.registry.Merge(other)
-	log.Printf("[Gossip] merged from %s, registry size: %d", peerAddr, len(g.registry.GetAllNodes()))
+	log.Printf("[Gossip] merged from peer, registry size: %d", len(g.registry.GetAllNodes()))
 }
 
 // noteFail учитывает неудачный синк; после gossipMaxFails подряд пир
