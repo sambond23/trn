@@ -1,8 +1,7 @@
 // trn — единый бинарник сети TRN.
 //
-//	trn.exe                        режим узла: 3 узла в одном процессе
-//	                               (entry/mid/exit, одно окно)
-//	trn.exe --single               режим узла: один узел (сервер / одна машина)
+//	trn.exe                        режим узла: 3 подузла (entry/mid/exit)
+//	                               в одном процессе, роли жёстко по позиции
 //	trn.exe --message "текст"      клиентский режим: отправить сообщение,
 //	                              дождаться ответа и завершиться
 //	trn.exe --chat                 клиентский режим: интерактивный ввод
@@ -61,7 +60,6 @@ func main() {
 	tunnelIPSelftest := flag.Bool("tunnel-ip-selftest", false, "самопроверка IP-in-TRN туннеля: ICMP-пакет через TRN → exit TUN+NAT → интернет")
 	vpnMode := flag.Bool("vpn", false, "VPN-режим (Windows x64): весь трафик системы через TRN (Wintun TUN); нужны права администратора")
 	vpnDuration := flag.Duration("vpn-duration", 0, "длительность VPN-сессии (0 = до Ctrl+C); удобно для автотестов")
-	singleNode := flag.Bool("single", false, "режим узла: запустить один узел вместо трёх (по умолчанию — три узла в одном процессе)")
 	flag.Parse()
 
 	cfg := loadConfig(*configPath)
@@ -99,7 +97,7 @@ func main() {
 		runClientMode(cfg, *message, *chat, *wait)
 		return
 	}
-	runNodeMode(cfg, *singleNode)
+	runNodeMode(cfg)
 }
 
 // runWithTimeout выполняет fn в горутине и обрывает тест по таймауту,
@@ -134,18 +132,14 @@ func loadConfig(path string) *internal.Config {
 	return cfg
 }
 
-// runNodeMode — режим узла: один бинарник поднимает три узла в одном
-// процессе (горутины, одно окно). Логика узлов не меняется: они координуются
-// через встречный порт (bootstrap), gossip и seed ровно как раньше, — просто
-// все три живут в одном процессе. Флаг --single запускает один узел.
-func runNodeMode(cfg *internal.Config, single bool) {
-	count := 3
-	if single {
-		count = 1
-	}
-	if count > 1 {
-		log.Printf("[TRN] запуск %d узлов в одном процессе (одно окно)...", count)
-	}
+// runNodeMode — режим узла: один бинарник поднимает три подузла (entry/mid/exit)
+// в одном процессе (горутины, одно окно). Логика узлов не меняется: они
+// координируются через встречный порт (bootstrap), gossip и seed ровно как
+// раньше, — просто все три живут в одном процессе. Одиночных узлов нет:
+// каждый процесс даёт полноценную тройку ролей (роль жёстко по позиции).
+func runNodeMode(cfg *internal.Config) {
+	const count = 3
+	log.Printf("[TRN] запуск %d подузлов в одном процессе (entry/mid/exit)...", count)
 	for i := 0; i < count; i++ {
 		nodeCfg := *cfg    // каждому узлу — своя копия конфига
 		nodeCfg.NodeID = 0 // случайный уникальный ID (иная идентичность, сертификат в памяти)

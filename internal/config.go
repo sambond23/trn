@@ -34,7 +34,7 @@ type Config struct {
 	TunnelTun   string `yaml:"tunnel_tun"`   // имя TUN-интерфейса (деф. trn0)
 	TunnelCIDR  string `yaml:"tunnel_cidr"`  // подсеть шлюза (деф. tunnel.DefaultCIDR = 10.200.0.1/24)
 	TunnelExt   string `yaml:"tunnel_ext"`   // внешний интерфейс NAT (пусто = по default route)
-	InitialRole string `yaml:"initial_role"` // "entry"/"mid"/"exit" вручную; пусто = авто после кворума
+	InitialRole string `yaml:"-"` // deprecated: роли теперь жёстко по позиции подузла (entry/mid/exit)
 	KeyRotation string `yaml:"key_rotation"` // период ротации ключей ("24h", "0" — выключить)
 
 	// SubnodeIndex — позиция подузла в процессе (0..2). Устанавливается
