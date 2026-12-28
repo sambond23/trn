@@ -28,6 +28,7 @@ type Config struct {
 	City          string  `yaml:"city"`
 	ExitAddr      string  `yaml:"exit_addr"` // целевой адрес для Exit-узла; пусто = демо-режим
 	MaxLoad       float64 `yaml:"max_load"`
+	Verbose       bool    `yaml:"verbose"` // логировать каждый пакет (отладка; в проде выкл — забивает диск)
 
 	// IP-in-TRN туннель (VPN): exit-сторона — TUN + NAT в интернет.
 	TunnelExit  bool   `yaml:"tunnel_exit"`  // этот узел обслуживает IP-туннель (TUN+NAT, требует root)
@@ -46,6 +47,11 @@ type Config struct {
 	BootNodes   []string `yaml:"boot_nodes"`   // якоря для получения реестра (IP/домен, порт или host:port)
 	ExitCountry string   `yaml:"exit_country"` // желаемая страна выхода
 	EntryCountry string  `yaml:"entry_country"` // желаемая страна entry-узла (пусто = любая)
+
+	// RegistryRefresh — период обновления реестра на клиенте (0 = только
+	// при Connect/сессии). Нужен мобильным клиентам: без фонового refresh
+	// LastSeen узлов протухает (30с) и GetNodes вернёт пустой список стран.
+	RegistryRefresh time.Duration `yaml:"-"`
 
 	keyRotation time.Duration
 }

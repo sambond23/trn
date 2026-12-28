@@ -139,6 +139,8 @@ func loadConfig(path string) *internal.Config {
 // каждый процесс даёт полноценную тройку ролей (роль жёстко по позиции).
 func runNodeMode(cfg *internal.Config) {
 	const count = 3
+	// Отладочное логирование пакетов (verbose) — только если явно включено.
+	internal.VerboseLog.Store(cfg.Verbose)
 	log.Printf("[TRN] запуск %d подузлов в одном процессе (entry/mid/exit)...", count)
 	for i := 0; i < count; i++ {
 		nodeCfg := *cfg    // каждому узлу — своя копия конфига

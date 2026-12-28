@@ -47,3 +47,8 @@ trn-*.zip
 seed.txt
 internal/build/salt.go
 internal/build/seed_blob.go
+
+# Собранные бинарники (не коммитить)
+trn-linux-amd64
+trn-linux-arm64
+trn-android.apk

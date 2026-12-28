@@ -155,10 +155,11 @@ func Connect(seedDomain string, exitCountry string) string {
 	state.mu.Unlock()
 
 	cfg := &internal.Config{
-		SeedDomain:    seedDomain,
-		ExitCountry:   exitCountry,
-		BootstrapPort: internal.DefaultBootstrapPort, // 50051 (иначе клиент зовёт 127.0.0.1:0)
-		SeedPort:      internal.DefaultSeedPort,      // 50051
+		SeedDomain:      seedDomain,
+		ExitCountry:     exitCountry,
+		BootstrapPort:   internal.DefaultBootstrapPort, // 50051 (иначе клиент зовёт 127.0.0.1:0)
+		SeedPort:        internal.DefaultSeedPort,      // 50051
+		RegistryRefresh: 15 * time.Second, // фоновый refresh реестра: иначе LastSeen протухает и список стран пустеет
 	}
 	cli := internal.NewTRNClient(cfg)
 	var errText string

@@ -39,6 +39,7 @@ type TRNClient struct {
 	seedPort         int
 	exitCountry      string // желаемая страна exit-узла (для повторного выбора)
 	entryCountry     string // желаемая страна entry-узла (для повторного выбора)
+	registryRefresh  time.Duration // период фонового обновления реестра (0 = выкл)
 	selectedExit     uint32
 	selectedEntry    uint32
 	session          *Session
@@ -94,6 +95,7 @@ func NewTRNClient(cfg *Config) *TRNClient {
 		seedPort:      cfg.SeedPort,
 		exitCountry:   cfg.ExitCountry,
 		entryCountry:  cfg.EntryCountry,
+		registryRefresh: cfg.RegistryRefresh,
 		pktCh:         make(chan *Packet, 64),
 		tunnelCh:      make(chan []byte, 256),
 	}
@@ -161,7 +163,24 @@ func (c *TRNClient) Connect() error {
 	if a, ok := c.registry.AnnouncerNode(); ok {
 		log.Printf("[Client] network entry point (announcer): node %d at %s", a.ID, a.Address)
 	}
+	// Фоновое обновление реестра: без него LastSeen узлов протухает (30с),
+	// GetNodes возвращает пустой список, и клиент теряет страны/маршрут.
+	if c.registryRefresh > 0 {
+		go c.registryRefreshLoop()
+	}
 	return nil
+}
+
+// registryRefreshLoop периодически подтягивает реестр из bootstrap-узлов,
+// чтобы записи узлов не протухали (LastSeen > 30с → узел «мертв»).
+func (c *TRNClient) registryRefreshLoop() {
+	ticker := time.NewTicker(c.registryRefresh)
+	defer ticker.Stop()
+	for range ticker.C {
+		if err := c.refreshRegistry(); err != nil {
+			log.Printf("[Client] registry refresh failed (using cached): %v", err)
+		}
+	}
 }
 
 // waitRolesReady ждёт, пока в реестре появятся все три роли (entry/mid/exit),

@@ -21,6 +21,11 @@ import (
 
 type NodeRole string
 
+// VerboseLog включает отладочное логирование каждого пакета (приём/пересылка).
+// В проде выключено: тысячи пакетов/сек забивают диск и журнал systemd,
+// что роняет скорость узла (I/O wait, своп). Включается через verbose: true.
+var VerboseLog atomic.Bool
+
 const (
 	RoleEntry NodeRole = "entry"
 	RoleMid   NodeRole = "mid"
@@ -181,7 +186,9 @@ func (b *moduleCore) handleBackward(pkt *Packet) error {
 		if addr == "" {
 			return errors.New("client address unknown")
 		}
-		log.Printf("[%s] delivering packet to client at %s", b.role, addr)
+		if VerboseLog.Load() {
+			log.Printf("[%s] delivering packet to client at %s", b.role, addr)
+		}
 		return b.dialAndWrite(addr, pkt.Marshal())
 	}
 	return b.forwardPacket(pos-1, pkt, pkt.Payload, pkt.Flags)
@@ -210,7 +217,9 @@ func (b *moduleCore) forwardPacket(nextPos int, pkt *Packet, payload []byte, fla
 		PayloadLen:     uint16(len(payload)),
 		Payload:        payload,
 	}
-	log.Printf("[%s] forwarding %d bytes to node %d at %s", b.role, len(payload), nextID, addr)
+	if VerboseLog.Load() {
+		log.Printf("[%s] forwarding %d bytes to node %d at %s", b.role, len(payload), nextID, addr)
+	}
 	return b.dialAndWrite(addr, newPkt.Marshal())
 }
 
@@ -295,7 +304,9 @@ func (e *EntryModule) HandlePacket(data []byte, src net.Addr) error {
 	if err != nil {
 		return err
 	}
-	log.Printf("[Entry] received packet from %s, flags=%d, sid=%d", src, pkt.Flags, pkt.SessionID)
+	if VerboseLog.Load() {
+		log.Printf("[Entry] received packet from %s, flags=%d, sid=%d", src, pkt.Flags, pkt.SessionID)
+	}
 	switch {
 	case isHandshakeInit(pkt):
 		return e.handleHandshake(pkt, src)
@@ -372,7 +383,9 @@ func (m *MidModule) HandlePacket(data []byte, src net.Addr) error {
 	if err != nil {
 		return err
 	}
-	log.Printf("[Mid] received packet from %s, flags=%d, sid=%d", src, pkt.Flags, pkt.SessionID)
+	if VerboseLog.Load() {
+		log.Printf("[Mid] received packet from %s, flags=%d, sid=%d", src, pkt.Flags, pkt.SessionID)
+	}
 	switch {
 	case isHandshakeInit(pkt):
 		return m.handleHandshake(pkt)
@@ -477,7 +490,9 @@ func (x *ExitModule) HandlePacket(data []byte, src net.Addr) error {
 	if err != nil {
 		return err
 	}
-	log.Printf("[Exit] received packet from %s, flags=%d, sid=%d", src, pkt.Flags, pkt.SessionID)
+	if VerboseLog.Load() {
+		log.Printf("[Exit] received packet from %s, flags=%d, sid=%d", src, pkt.Flags, pkt.SessionID)
+	}
 	switch {
 	case isHandshakeInit(pkt):
 		return x.handleHandshake(pkt)
@@ -659,7 +674,9 @@ func (x *ExitModule) sendResponse(pkt *Packet, key []byte, resp []byte) {
 		log.Printf("[Exit] failed to send response back: %v", err)
 		return
 	}
-	log.Printf("[Exit] response (%d bytes) sent back to client", len(resp))
+	if VerboseLog.Load() {
+		log.Printf("[Exit] response (%d bytes) sent back to client", len(resp))
+	}
 }
 
 // ---------- IP-in-TRN туннель (VPN) ----------
