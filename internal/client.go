@@ -223,7 +223,7 @@ func (c *TRNClient) refreshRegistry() error {
 		if err != nil {
 			gconn.Close()
 			lastErr = err
-			log.Printf("[Client] sync from %s failed: %v", addr, err)
+			log.Printf("[Client] sync failed: %v", err)
 			continue
 		}
 		accepted := 0
